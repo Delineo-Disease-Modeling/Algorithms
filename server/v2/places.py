@@ -60,11 +60,12 @@ def _assign_cbg(rows, geometries):
 def load_places(geometries, progress_callback=None, fetch=fetch_overpass):
     """Classified OSM places inside the selected CBGs, sorted for stable ids.
 
-    Returns (places, missing_fields). Each place dict has osm_id, name, function,
+    Returns (places, missing_fields, download_report). Each place dict has osm_id, name, function,
     school_level, latitude, longitude, cbg, street_address and postal_code.
     """
     rows, seen = [], set()
-    for element in fetch_tiles('places', places_query, geometries, progress_callback, fetch):
+    elements, download = fetch_tiles('places', places_query, geometries, progress_callback, fetch)
+    for element in elements:
         tags = element.get('tags') or {}
         classified = classify_tags(tags)
         point = element_point(element)
@@ -87,15 +88,16 @@ def load_places(geometries, progress_callback=None, fetch=fetch_overpass):
     places = _assign_cbg(rows, geometries)
     places.sort(key=lambda p: (p['function'], p['name'], p['latitude'], p['longitude'], p['osm_id']))
     present = {place['function'] for place in places}
-    missing = [{'field': f'places.{function}', 'reason': 'none_in_region'}
+    missing = [{'field': f'places.{function}', 'reason': 'coverage_unknown' if download['failed_tiles'] else 'none_in_region'}
                for function in REQUIRED_FUNCTIONS if function not in present]
-    return places, missing
+    return places, missing, download
 
 
 def load_home_points(geometries, progress_callback=None, fetch=fetch_overpass):
-    """cbg -> sorted [(longitude, latitude)] of OSM residential building centers."""
+    """Return (CBG -> sorted residential points, download_report)."""
     rows, seen = [], set()
-    for element in fetch_tiles('homes', homes_query, geometries, progress_callback, fetch):
+    elements, download = fetch_tiles('homes', homes_query, geometries, progress_callback, fetch)
+    for element in elements:
         point = element_point(element)
         if point is None or (element['type'], element['id']) in seen:
             continue
@@ -104,4 +106,4 @@ def load_home_points(geometries, progress_callback=None, fetch=fetch_overpass):
     points = {}
     for row in _assign_cbg(rows, geometries):
         points.setdefault(row['cbg'], []).append((row['longitude'], row['latitude']))
-    return {cbg: sorted(values) for cbg, values in points.items()}
+    return {cbg: sorted(values) for cbg, values in points.items()}, download

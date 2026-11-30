@@ -16,7 +16,7 @@ from typing import Callable, Sequence
 
 DEFAULT_ENDPOINTS = (
     "https://overpass-api.de/api/interpreter",
-    "https://overpass.kumi.systems/api/interpreter",
+    # "https://overpass.kumi.systems/api/interpreter",
     "https://overpass.private.coffee/api/interpreter",
 )
 USER_AGENT = "delineo-v2"
@@ -54,14 +54,16 @@ def fetch_overpass(
     query: str,
     *,
     endpoints: Sequence[str] = DEFAULT_ENDPOINTS,
+    ##### ========== Modify Timeout Here ========== #####
     attempts_per_endpoint: int = 3,
-    request_timeout: float = 200.0,
+    request_timeout: float = 60.0,
     backoff_seconds: float = 5.0,
-    deadline_seconds: float = 900.0,
+    deadline_seconds: float = 60.0,
     min_elements: int = 0,
     opener: Callable = urllib.request.urlopen,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
+    progress_callback=None,
 ) -> dict:
     """POST ``query`` and return a payload that passed ``validate_payload``."""
     if not endpoints:
@@ -72,21 +74,41 @@ def fetch_overpass(
     last_reason = UNAVAILABLE
     tries_made = 0
 
-    for endpoint in endpoints:
-        for attempt in range(attempts_per_endpoint):
-            if tries_made and clock() - started >= deadline_seconds:
-                attempts.append(f"gave up after {deadline_seconds:.0f}s")
+    # Try another mirror immediately; only back off before revisiting mirrors.
+    for attempt in range(attempts_per_endpoint):
+        for endpoint in endpoints:
+            remaining = deadline_seconds - (clock() - started)
+            if remaining <= 0:
                 raise OverpassError(last_reason, _summary(last_reason, attempts), attempts)
             tries_made += 1
+            timeout = min(request_timeout, remaining)
+            host = urllib.parse.urlparse(endpoint).netloc
+            if progress_callback:
+                progress_callback(
+                    f'Requesting {host}, attempt {tries_made}/{len(endpoints) * attempts_per_endpoint} '
+                    f'(timeout {timeout:.0f}s; retry budget {remaining:.0f}s remaining)...')
             try:
-                return _one_try(endpoint, body, request_timeout, min_elements, opener)
+                return _one_try(endpoint, body, timeout, min_elements, opener)
             except _Failure as failure:
                 last_reason = failure.reason
                 attempts.append(f"{endpoint}: {failure.reason}: {failure.detail}")
+                if progress_callback:
+                    progress_callback(f'{host}: {failure.detail} ({failure.reason}).')
                 if not failure.retry:
                     raise OverpassError(failure.reason, _summary(failure.reason, attempts), attempts)
-                if attempt < attempts_per_endpoint - 1:
-                    sleep(_delay(failure.wait, backoff_seconds, attempt))
+                # Respect explicit rate-limit waits, even when changing mirrors.
+                if failure.wait is not None:
+                    remaining = max(0.0, deadline_seconds - (clock() - started))
+                    delay = min(_delay(failure.wait, backoff_seconds, attempt), remaining)
+                    if progress_callback and delay:
+                        progress_callback(f'Map service requested a {delay:.0f}s retry delay...')
+                    sleep(delay)
+        if attempt < attempts_per_endpoint - 1:
+            remaining = max(0.0, deadline_seconds - (clock() - started))
+            delay = min(_delay(None, backoff_seconds, attempt), remaining)
+            if progress_callback and delay:
+                progress_callback(f'All map mirrors failed this round; retrying in {delay:.0f}s...')
+            sleep(delay)
 
     raise OverpassError(last_reason, _summary(last_reason, attempts), attempts)
 

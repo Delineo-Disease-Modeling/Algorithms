@@ -239,8 +239,12 @@ def register_routes(
     @app.route('/clustering-progress/<int:cid>', methods=['GET'])
     @cross_origin()
     def route_clustering_progress(cid):
+        try:
+            cursor = max(0, int(request.headers.get('Last-Event-ID', '0')))
+        except ValueError:
+            cursor = 0
         return FlaskResponse(
-            stream_events(clustering_store, cid, interval_seconds=0.5, include_result_on_done=True),
+            stream_events(clustering_store, cid, interval_seconds=0.5, include_result_on_done=True, cursor=cursor),
             mimetype='text/event-stream',
             headers={
                 'Cache-Control': 'no-cache',

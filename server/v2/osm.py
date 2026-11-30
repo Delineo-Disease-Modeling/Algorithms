@@ -12,7 +12,7 @@ from tempfile import NamedTemporaryFile
 from shapely.geometry import box
 
 from . import CACHE_DIR
-from .overpass import OverpassError, fetch_overpass, validate_payload
+from .overpass import BAD_QUERY, OverpassError, fetch_overpass, validate_payload
 
 TILE_DEGREES = 0.1
 CACHE_VERSION = 1
@@ -48,7 +48,7 @@ def places_query(bbox):
     south, west, north, east = bbox
     box_text = f'{south},{west},{north},{east}'
     return (
-        '[out:json][timeout:180];('
+        '[out:json][timeout:45];('
         f'nwr["amenity"~"^({PLACE_AMENITIES})$"]({box_text});'
         f'nwr["shop"]({box_text});'
         f'nwr["office"]({box_text});'
@@ -59,7 +59,7 @@ def places_query(bbox):
 def homes_query(bbox):
     south, west, north, east = bbox
     return (
-        '[out:json][timeout:180];'
+        '[out:json][timeout:45];'
         f'nwr["building"~"^({HOME_BUILDINGS})$"]({south},{west},{north},{east});'
         'out center ids qt;'
     )
@@ -101,20 +101,40 @@ def fetch_tiles(kind, query_for, geometries, progress_callback=None, fetch=fetch
     """Deduplicated OSM elements for every tile touching the region.
 
     ``progress_callback(message, fraction)`` is optional; fraction runs 0..1.
-    A tile that cannot be fetched raises OverpassError. It is never skipped,
-    because a silent gap would look like a town without places.
+    Returns (elements, download_report). Exhausted API failures are recorded;
+    other errors still fail the job. Failed tiles are never cached.
     """
     tiles = tiles_for(geometries)
     OSM_DIR.mkdir(parents=True, exist_ok=True)
     elements = {}
+    report = {"total_tiles": len(tiles), "successful_tiles": 0, "failed_tiles": []}
     for index, (i, j) in enumerate(tiles):
-        if progress_callback:
-            progress_callback(f'Loading OSM {kind} tile {index + 1}/{len(tiles)}...', index / max(len(tiles), 1))
+        label = f'OSM {kind} tile {index + 1}/{len(tiles)}'
         path = OSM_DIR / f'{kind}_v{CACHE_VERSION}_{TILE_DEGREES}_{i}_{j}.json'
         payload = _read_tile(path)
+        if progress_callback:
+            progress_callback(f'{label}: using cache' if payload is not None else f'{label}: downloading...', index / max(len(tiles), 1))
         if payload is None:
-            payload = fetch(query_for(tile_bounds(i, j)), min_elements=0)
+            options = {}
+            if fetch is fetch_overpass and progress_callback:
+                options['progress_callback'] = lambda message: progress_callback(f'{label}: {message}', index / max(len(tiles), 1))
+            try:
+                payload = fetch(query_for(tile_bounds(i, j)), min_elements=0, **options)
+            except OverpassError as exc:
+                if exc.reason == BAD_QUERY:
+                    raise
+                south, west, north, east = tile_bounds(i, j)
+                tile = box(west, south, east, north)
+                report['failed_tiles'].append({
+                    'tile': [i, j], 'reason': exc.reason, 'message': str(exc),
+                    'affected_cbgs': sorted(cbg for cbg, geometry in geometries.items()
+                                            if geometry.intersects(tile)),
+                })
+                if progress_callback:
+                    progress_callback(f'{label} failed ({exc.reason}); continuing with remaining tiles.', (index + 1) / len(tiles))
+                continue
             _write_tile(path, {'elements': payload['elements']})
+        report['successful_tiles'] += 1
         for element in payload['elements']:
             elements[(element.get('type'), element.get('id'))] = element
-    return list(elements.values())
+    return list(elements.values()), report

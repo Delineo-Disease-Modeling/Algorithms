@@ -45,7 +45,7 @@ def test_classify_tags():
 
 
 def test_load_places_assigns_cbg_and_caches(fake_fetch):
-    places, missing = load_places(POLYGONS, fetch=fake_fetch)
+    places, missing, download = load_places(POLYGONS, fetch=fake_fetch)
     assert {p['name']: p['cbg'] for p in places} == {'Oak': CBG, 'Mart': CBG, 'Firm': OTHER, 'pharmacy': CBG}
     assert missing == []
     calls = len(fake_fetch.calls)
@@ -55,5 +55,70 @@ def test_load_places_assigns_cbg_and_caches(fake_fetch):
 
 
 def test_load_home_points(fake_fetch):
-    points = load_home_points(POLYGONS, fetch=fake_fetch)
+    points, download = load_home_points(POLYGONS, fetch=fake_fetch)
     assert points == {CBG: [(-79.415, 39.405)], OTHER: [(-79.405, 39.406)]}
+
+
+def test_failed_tile_does_not_stop_remaining_tiles_or_cache_empty_failure(tmp_path, monkeypatch):
+    from v2.overpass import OverpassError
+    monkeypatch.setattr(osm, 'OSM_DIR', tmp_path)
+    geometries = {'a': box(0.01, 0.01, 0.29, 0.09)}
+    calls = []
+    failing = [True]
+
+    def fetch(query, **kwargs):
+        calls.append(query)
+        if query == '0.1' and failing[0]:
+            raise OverpassError('timeout', 'Timed out')
+        return {'elements': []}
+
+    query = lambda bounds: str(bounds[1])
+    elements, report = osm.fetch_tiles('places', query, geometries, fetch=fetch)
+    assert elements == []
+    assert calls == ['0.0', '0.1', '0.2']
+    assert report['successful_tiles'] == 2  # empty successful responses count
+    assert report['failed_tiles'][0]['affected_cbgs'] == ['a']
+    assert report['failed_tiles'][0]['tile'] == [1, 0]
+    assert len(list(tmp_path.glob('*.json'))) == 2
+    failing[0] = False
+    calls.clear()
+    _, report = osm.fetch_tiles('places', query, geometries, fetch=fetch)
+    assert calls == ['0.1']  # only the failed tile needs another download
+    assert report['successful_tiles'] == 3
+    assert report['failed_tiles'] == []
+
+
+def test_empty_region_is_distinguished_from_unknown_coverage(tmp_path, monkeypatch):
+    from v2.overpass import OverpassError
+    monkeypatch.setattr(osm, 'OSM_DIR', tmp_path)
+
+    def fail(query, **kwargs):
+        raise OverpassError('timeout', 'Timed out')
+
+    _, missing, report = load_places(POLYGONS, fetch=fail)
+    assert report['successful_tiles'] == 0
+    assert all(field['reason'] == 'coverage_unknown' for field in missing)
+    _, missing, report = load_places(POLYGONS, fetch=lambda *args, **kwargs: {'elements': []})
+    assert not report['failed_tiles']
+    assert all(field['reason'] == 'none_in_region' for field in missing)
+
+
+def test_unexpected_errors_remain_fatal(tmp_path, monkeypatch):
+    monkeypatch.setattr(osm, 'OSM_DIR', tmp_path)
+
+    def broken(query, **kwargs):
+        raise ValueError('Programming error')
+
+    with pytest.raises(ValueError, match='Programming error'):
+        load_places(POLYGONS, fetch=broken)
+
+
+def test_rejected_query_remains_fatal(tmp_path, monkeypatch):
+    from v2.overpass import OverpassError
+    monkeypatch.setattr(osm, 'OSM_DIR', tmp_path)
+
+    def rejected(query, **kwargs):
+        raise OverpassError('bad_query', 'Query rejected')
+
+    with pytest.raises(OverpassError, match='Query rejected'):
+        load_places(POLYGONS, fetch=rejected)

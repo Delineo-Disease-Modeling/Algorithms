@@ -33,6 +33,7 @@ def main():
     parser.add_argument('--coverage', type=float, default=5.0,
                         help='percent of commuting jobs to cover when expanding the region (default 5)')
     parser.add_argument('--hours', type=int, default=48, help='hours to simulate (default 48)')
+    parser.add_argument('--allow-incomplete-map', action='store_true')
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--start', default='2026-10-12', help='midnight start date, default a Monday')
     args = parser.parse_args()
@@ -50,10 +51,17 @@ def main():
 
     say('3/6 OSM places and residential buildings')
     geometries = load_selected_cbgs(cluster)
-    places, missing = load_places(geometries, say)
-    home_points = load_home_points(geometries, say)
+    places, missing, places_download = load_places(geometries, say)
+    home_points, homes_download = load_home_points(geometries, say)
     say(f'    {len(places)} places, {sum(len(v) for v in home_points.values())} home points; '
         f'missing: {[m["field"] for m in missing] or "none"}')
+
+    map_complete = not (places_download['failed_tiles'] or homes_download['failed_tiles'])
+    downloads = {'places': places_download, 'homes': homes_download}
+    if not map_complete:
+        say('Map preparation incomplete: ' + json.dumps(downloads))
+        if not args.allow_incomplete_map:
+            raise SystemExit('Retry missing tiles or explicitly pass --allow-incomplete-map.')
 
     say('4/6 LODES commuting flows')
     flows = load_commute_flows(cluster, load_manifest(), say)
@@ -75,7 +83,8 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     path = out / f'{args.zip}_{args.seed}.json'
     path.write_text(json.dumps({
-        'summary': summary, 'trace': trace, 'places': places,
+        'map_complete': map_complete, 'map_downloads': downloads,
+        'allow_incomplete_map': args.allow_incomplete_map, 'summary': summary, 'trace': trace, 'places': places,
         'people': [p.__dict__ for p in people], 'homes': [h.__dict__ for h in homes],
         'patterns': patterns}))
     say(f'Wrote {path}')

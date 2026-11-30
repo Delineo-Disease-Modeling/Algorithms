@@ -18,8 +18,13 @@
 - Job progress → `/clustering-progress/<id>` (existing progress stream).
 - Source files → `server/data/v2/` cache (override with `DELINEO_V2_CACHE_DIR`; reuse across requests).
 - Preview and prepared results → in-memory `ProgressStore` (cleared on server restart).
-- UI/census confirmation -> `POST /v2/places` (census job ID) -> `osm.py`/`places.py` (tiled, cached Overpass: places + residential buildings, assigned to selected CBGs).
-- `lodes.load_commute_flows` -> home CBG -> work CBG job counts for the selected CBGs (input for later work assignment; not yet called by a route).
+- UI region confirmation -> `POST /v2/places` ({preview_id}), in parallel with Census preparation -> `osm.py`/`places.py` (tiled, cached Overpass: places + residential buildings, assigned to selected CBGs).
+- `lodes.load_commute_flows` -> home CBG -> work CBG job counts for the selected CBGs (used by agent/town generation).
 - OSM tiles -> `server/data/v2/osm/` cache (0.1 degree grid, shared across regions).
 - Quick run without the UI: `cd server; python -m v2.run_trace --zip 21550` (needs CENSUS_API_KEY) -> region, census, OSM, LODES flows, people + workplaces (`people.py`, `commute.py`), Mesa movement (`mesa_model.py`), printed trace + JSON in `server/data/v2/runs/`.
-- Same chain over HTTP: `POST /v2/region` -> `/v2/population` -> `/v2/places` -> `POST /v2/town` ({places_id, hours?, seed?}); each returns a `clustering_id` streamed at `/clustering-progress/<id>`.
+- Same chain over HTTP: `POST /v2/region` -> parallel `/v2/population` and `/v2/places` -> review summaries -> `POST /v2/agents` ({census_id, places_id, seed?}). `/v2/town` accepts the same IDs plus hours to also run movement; each returns a `clustering_id` streamed at `/clustering-progress/<id>`.
+
+- Map jobs retain places and residential points in memory. Generation rejects Census/map jobs from different previews. The UI retries failed preparation steps independently; successful tile downloads are reused. Agents are retained in memory; restarting the server requires preparing the region again.
+
+- Exhausted Overpass failures are recorded per tile; remaining places and home tiles still run. Map results include `complete` and separate `downloads.places` / `downloads.homes` reports with failed tiles and potentially affected CBGs. Successful empty responses count as retrieved; failures are never cached.
+- Retry missing tiles by repeating `/v2/places` with the same preview ID. Successful cached tiles are reused. Incomplete inputs require `allow_incomplete_map: true` on `/v2/agents` or `/v2/town`; generated results retain the coverage report and acceptance. The CLI uses `--allow-incomplete-map` for the same explicit choice. Unexpected non-API errors remain fatal.

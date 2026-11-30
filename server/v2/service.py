@@ -57,7 +57,7 @@ class V2RegionService:
     def __init__(self, clustering_store, population_client):
         self.clustering_store = clustering_store
         self.population_client = population_client
-        # Per-job place lists. Kept out of the progress store because its result
+        # Per-job generation inputs and outputs. Kept out of the progress store because its result
         # is streamed to the browser. In memory only: cleared on server restart.
         self.artifacts = {}
 
@@ -83,39 +83,54 @@ class V2RegionService:
         threading.Thread(target=run, daemon=True).start()
         return cid
 
-    def start_places_job(self, census_id):
-        """OSM places and residential buildings for a confirmed census job's CBGs."""
-        census = self._require(census_id, 'census_inputs')
+    def _require_preview(self, preview_id):
+        preview = self.clustering_store.get_result(preview_id)
+        if (not preview or preview.get('region_metadata', {}).get('method') != 'v2'
+                or not preview.get('population_by_cbg')):
+            raise ValueError('Completed region preview is unavailable. Generate the preview again before confirming.')
+        return preview
+
+    def start_places_job(self, preview_id):
+        """OSM inputs need only the confirmed region, not Census demographics."""
+        preview = self._require_preview(preview_id)
 
         def work(cid, progress):
             progress('Loading region boundaries...', 2)
-            geometries = load_selected_cbgs(census['cluster'])
-            places, missing = load_places(geometries, lambda m, f: progress(m, 5 + int(45 * f)))
-            home_points = load_home_points(geometries, lambda m, f: progress(m, 50 + int(45 * f)))
-            self.artifacts[cid] = {'places': places}
+            geometries = load_selected_cbgs(preview['cluster'])
+            places, missing, places_download = load_places(geometries, lambda m, f: progress(m, 5 + int(45 * f)))
+            home_points, homes_download = load_home_points(geometries, lambda m, f: progress(m, 50 + int(45 * f)))
+            complete = not (places_download['failed_tiles'] or homes_download['failed_tiles'])
+            downloads = {'places': places_download, 'homes': homes_download}
+            self.artifacts[cid] = {'places': places, 'home_points': home_points}
             by_function = {}
             for place in places:
                 by_function[place['function']] = by_function.get(place['function'], 0) + 1
             result = {
-                'stage': 'places', 'census_id': census_id, 'preview_id': census['preview_id'],
-                'seed': census['seed'], 'cluster': census['cluster'], 'missing_fields': missing,
+                'complete': complete, 'downloads': downloads,
+                'stage': 'places', 'preview_id': preview_id, 'cluster': preview['cluster'], 'missing_fields': missing,
                 'summary': {
                     'place_count': len(places), 'places_by_function': by_function,
-                    'cbgs_without_places': len(set(census['cluster']) - {p['cbg'] for p in places}),
+                    'cbgs_without_places': len(set(preview['cluster']) - {p['cbg'] for p in places}),
                     'osm_home_points': sum(len(v) for v in home_points.values()),
-                    'cbgs_without_osm_homes': len(set(census['cluster']) - home_points.keys()),
+                    'cbgs_without_osm_homes': len(set(preview['cluster']) - home_points.keys()),
                 },
             }
-            self.clustering_store.update(cid, 'Places ready', 100, done=True, result=result)
+            self.clustering_store.update(cid, 'Map inputs ready' if complete else 'Map preparation incomplete', 100, done=True, result=result)
 
         return self._start_job('places', work)
 
-    def start_town_job(self, places_id, seed=None, hours=48):
-        """People, households, workplaces and a Mesa movement run for a places job's region."""
+    def start_town_job(self, places_id, census_id, seed=None, hours=48, allow_incomplete_map=False):
+        """Generate agents; optionally run movement when hours is provided."""
         places_result = self._require(places_id, 'places')
-        census_result = self._require(places_result['census_id'], 'census_inputs')
+        census_result = self._require(census_id, 'census_inputs')
+        if not places_result['complete'] and not allow_incomplete_map:
+            raise ValueError('Map inputs are incomplete. Retry missing tiles or explicitly choose to continue with incomplete map data.')
+        if (places_result['preview_id'] != census_result['preview_id']
+                or set(places_result['cluster']) != set(census_result['cluster'])):
+            raise ValueError('Census and map inputs must belong to the same confirmed region.')
         places = (self.artifacts.get(places_id) or {}).get('places')
-        if places is None:
+        home_points = (self.artifacts.get(places_id) or {}).get('home_points')
+        if places is None or home_points is None:
             raise ValueError(f'Places for job {places_id} are unavailable (server restarted?). Run /v2/places again.')
         seed = census_result['seed'] if seed is None else seed
 
@@ -124,25 +139,26 @@ class V2RegionService:
             cluster = census_result['cluster']
             progress('Loading region boundaries...', 2)
             geometries = load_selected_cbgs(cluster)
-            home_points = load_home_points(geometries, lambda m, f: progress(m, 3 + int(10 * f)))
             flows = load_commute_flows(cluster, load_manifest(), lambda m, f: progress(m, 13 + int(10 * f)))
             people, homes, summary = generate_town(
                 census_result['census'], geometries, places, home_points, flows, seed,
                 lambda m, f: progress(m, 25 + int(40 * f)))
-            progress(f'Running Mesa movement for {hours} hours...', 70)
-            patterns = run_movement(people, hours, seed=seed)
+            summary['people_count'] = len(people)
+            summary['home_count'] = len(homes)
+            if hours is not None:
+                progress(f'Running Mesa movement for {hours} hours...', 70)
+            patterns = run_movement(people, hours, seed=seed) if hours is not None else {}
             self.artifacts[cid] = {'people': people, 'homes': homes, 'patterns': patterns}
-            result = {'stage': 'town', 'places_id': places_id, 'seed': seed, 'hours': hours,
-                      'summary': summary, 'sample_trace': sample_trace(people, patterns)}
-            self.clustering_store.update(cid, 'Town ready', 100, done=True, result=result)
+            result = {'stage': 'town' if hours is not None else 'agents', 'census_id': census_id, 'places_id': places_id, 'seed': seed, 'hours': hours,
+                      'map_complete': places_result['complete'], 'map_downloads': places_result['downloads'],
+                      'allow_incomplete_map': allow_incomplete_map,
+                      'summary': summary, 'sample_trace': sample_trace(people, patterns) if hours is not None else {}}
+            self.clustering_store.update(cid, 'Town ready' if hours is not None else 'Agents ready', 100, done=True, result=result)
 
         return self._start_job('town', work)
 
     def start_population_job(self, preview_id, seed):
-        preview = self.clustering_store.get_result(preview_id)
-        if (not preview or preview.get('region_metadata', {}).get('method') != 'v2'
-                or not preview.get('population_by_cbg')):
-            raise ValueError('Completed region preview is unavailable. Generate the preview again before confirming.')
+        preview = self._require_preview(preview_id)
         cid = self.clustering_store.next_id()
 
         def run():

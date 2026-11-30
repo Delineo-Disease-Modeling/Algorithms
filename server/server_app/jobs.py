@@ -38,20 +38,23 @@ class ProgressStore:
             return self._results.get(key)
 
 
-def stream_events(store, key, interval_seconds=0.5, include_result_on_done=False):
-    cursor = 0
+def stream_events(store, key, interval_seconds=0.5, include_result_on_done=False, cursor=0):
+    last_heartbeat = time.monotonic()
     while True:
         events, new_cursor = store.events_since(key, cursor)
-        for event in events:
+        for event_id, event in enumerate(events, start=cursor + 1):
             if include_result_on_done and event.get('done'):
                 payload = dict(event)
                 result = store.get_result(key)
                 if result is not None:
                     payload['result'] = result
-                yield f"data: {json.dumps(payload)}\n\n"
+                yield f"id: {event_id}\ndata: {json.dumps(payload)}\n\n"
                 return
-            yield f"data: {json.dumps(event)}\n\n"
+            yield f"id: {event_id}\ndata: {json.dumps(event)}\n\n"
             if event.get('done') or event.get('error'):
                 return
+        if time.monotonic() - last_heartbeat >= 15:
+            yield ': heartbeat\n\n'
+            last_heartbeat = time.monotonic()
         cursor = new_cursor
         time.sleep(interval_seconds)
