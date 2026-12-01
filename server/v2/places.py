@@ -14,6 +14,24 @@ _AMENITY_FUNCTIONS = {
     'doctors': ('clinic', None),
     'dentist': ('clinic', None),
     'hospital': ('clinic', None),
+    # Social and community places used by the schedule rules (schedule.py).
+    'place_of_worship': ('worship', None),
+    'restaurant': ('restaurant', None),
+    'cafe': ('restaurant', None),
+    'fast_food': ('restaurant', None),
+    'bar': ('social', None),
+    'pub': ('social', None),
+    'cinema': ('social', None),
+    'theatre': ('social', None),
+    'library': ('community', None),
+    'community_centre': ('community', None),
+    'social_centre': ('community', None),
+}
+_LEISURE_FUNCTIONS = {
+    'park': ('park', None),
+    'playground': ('park', None),
+    'fitness_centre': ('social', None),
+    'sports_centre': ('social', None),
 }
 _GROCERY_SHOPS = {'supermarket', 'convenience', 'greengrocer', 'grocery'}
 REQUIRED_FUNCTIONS = ('school', 'grocery', 'workplace')
@@ -32,6 +50,9 @@ def classify_tags(tags):
     amenity, shop, office = _tag(tags, 'amenity'), _tag(tags, 'shop'), _tag(tags, 'office')
     if amenity in _AMENITY_FUNCTIONS:
         return _AMENITY_FUNCTIONS[amenity]
+    leisure = _tag(tags, 'leisure')
+    if leisure in _LEISURE_FUNCTIONS:
+        return _LEISURE_FUNCTIONS[leisure]
     if shop in _GROCERY_SHOPS:
         return 'grocery', None
     if shop or office:
