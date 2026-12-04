@@ -15,10 +15,13 @@ from . import CACHE_DIR
 from .overpass import BAD_QUERY, OverpassError, fetch_overpass, validate_payload
 
 TILE_DEGREES = 0.1
-CACHE_VERSION = 1
+CACHE_VERSION = 2   # 2: places query adds social/community amenities and leisure
 OSM_DIR = CACHE_DIR / 'osm'
 
-PLACE_AMENITIES = 'school|kindergarten|college|university|pharmacy|clinic|doctors|dentist|hospital'
+PLACE_AMENITIES = ('school|kindergarten|college|university|pharmacy|clinic|doctors|dentist|hospital|'
+                   'place_of_worship|restaurant|cafe|fast_food|bar|pub|cinema|theatre|'
+                   'library|community_centre|social_centre')
+PLACE_LEISURE = 'park|playground|fitness_centre|sports_centre'
 HOME_BUILDINGS = ('house|residential|apartments|detached|semidetached_house|terrace|bungalow|'
                   'duplex|dormitory|farm|cabin|static_caravan')
 
@@ -52,6 +55,7 @@ def places_query(bbox):
         f'nwr["amenity"~"^({PLACE_AMENITIES})$"]({box_text});'
         f'nwr["shop"]({box_text});'
         f'nwr["office"]({box_text});'
+        f'nwr["leisure"~"^({PLACE_LEISURE})$"]({box_text});'
         ');out center tags qt;'
     )
 

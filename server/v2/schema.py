@@ -19,6 +19,8 @@ class Person:
     household_size: int = 1
     household_type: str = 'nonfamily'   # family | nonfamily | group_quarters
     school_level: str | None = None     # preschool | k12 | college, only for enrolled people
+    school_osm_id: str | None = None    # nearest school of the person's level (schedule.assign_anchors)
+    worship_osm_id: str | None = None   # household's place of worship, if it attends (schedule.assign_anchors)
     # TODO: school/grocery/health-care assignment and any disease-model attributes
     #       (vaccination, comorbidity, ...).
 

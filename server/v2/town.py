@@ -9,6 +9,7 @@ from datetime import datetime
 
 from .commute import assign_workplaces
 from .people import attach_workplaces, build_population, worker_counts
+from .schedule import assign_anchors
 
 
 def generate_town(census, geometries, places, home_points, flows, seed=42, progress_callback=None):
@@ -17,33 +18,42 @@ def generate_town(census, geometries, places, home_points, flows, seed=42, progr
         census, geometries, home_points, seed, progress_callback)
     assignments, commute_summary = assign_workplaces(
         worker_counts(people), flows, places, set(census['block_groups']), seed)
+    people = attach_workplaces(people, assignments)
+    people, anchor_summary = assign_anchors(people, homes, places, seed)
     summary = {'population': population_summary, 'commute': commute_summary,
-               'places': len(places)}
-    return attach_workplaces(people, assignments), homes, summary
+               'anchors': anchor_summary, 'places': len(places)}
+    return people, homes, summary
 
 
-def run_movement(people, hours=48, start=datetime(2026, 10, 12), seed=42):
-    """Run the Mesa model. ``start`` should be midnight; the default is a Monday."""
+def run_movement(people, hours=48, start=datetime(2026, 10, 12), seed=42, homes=None, places=None):
+    """Run the Mesa model. ``start`` should be midnight; the default is a Monday.
+
+    Pass homes and places so errand, school and social trips have somewhere to go;
+    without them only the work rule fires.
+    """
     from .mesa_model import run_patterns   # Mesa is only needed for this step
-    return run_patterns(people, start, hours, seed)
+    return run_patterns(people, start, hours, seed, homes, places)
 
 
 def sample_trace(people, patterns, workers=5, others=2):
     """Where a few people are over time, as location changes only.
 
     Returns {person_id: {'role', 'work_type', 'moves': [[minute, 'home'|'place', location_id]]}}.
-    Picks workers with a matched OSM workplace first, so the trace shows movement.
+    Picks workers with a matched OSM workplace first, so the trace shows movement,
+    then ``others`` non-workers spread across students, retirees, adults at home and kids.
     """
+    from .schedule import person_type
     chosen = [p for p in people if p.work_type == 'poi'][:workers]
-    chosen += [p for p in people if p.role != 'worker'][:others]
-    wanted = {p.person_id for p in chosen}
-    moves = {pid: [] for pid in wanted}
-    for minute in sorted(patterns, key=int):
-        step = patterns[minute]
-        for kind, bucket in (('home', step['homes']), ('place', step['places'])):
-            for location, members in bucket.items():
-                for pid in wanted.intersection(members):
-                    if not moves[pid] or moves[pid][-1][1:] != [kind, location]:
-                        moves[pid].append([int(minute), kind, location])
-    return {p.person_id: {'role': p.role, 'work_type': p.work_type, 'moves': moves[p.person_id]}
+    groups = {}
+    for person in people:
+        if person.role != 'worker':
+            groups.setdefault(person_type(person), []).append(person)
+    queues = [groups[k] for k in sorted(groups)]
+    while len(chosen) < workers + others and any(queues):
+        for queue in queues:
+            if queue and len(chosen) < workers + others:
+                chosen.append(queue.pop(0))
+    from .storage import person_moves
+    moves = person_moves(patterns, {p.person_id for p in chosen})
+    return {p.person_id: {'role': p.role, 'work_type': p.work_type, 'moves': moves.get(p.person_id, [])}
             for p in chosen}
