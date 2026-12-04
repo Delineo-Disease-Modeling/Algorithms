@@ -135,6 +135,7 @@ class V2RegionService:
         seed = census_result['seed'] if seed is None else seed
 
         def work(cid, progress):
+            from .storage import person_moves
             from .town import generate_town, run_movement, sample_trace
             cluster = census_result['cluster']
             progress('Loading region boundaries...', 2)
@@ -147,8 +148,10 @@ class V2RegionService:
             summary['home_count'] = len(homes)
             if hours is not None:
                 progress(f'Running Mesa movement for {hours} hours...', 70)
-            patterns = run_movement(people, hours, seed=seed) if hours is not None else {}
-            self.artifacts[cid] = {'people': people, 'homes': homes, 'patterns': patterns}
+            patterns = run_movement(people, hours, seed=seed, homes=homes, places=places) if hours is not None else {}
+            # Movement kept as moves (storage.py); storage.expand_moves rebuilds snapshots.
+            self.artifacts[cid] = {'people': people, 'homes': homes, 'moves': person_moves(patterns),
+                                   'hours': hours, 'seed': seed}
             result = {'stage': 'town' if hours is not None else 'agents', 'census_id': census_id, 'places_id': places_id, 'seed': seed, 'hours': hours,
                       'map_complete': places_result['complete'], 'map_downloads': places_result['downloads'],
                       'allow_incomplete_map': allow_incomplete_map,

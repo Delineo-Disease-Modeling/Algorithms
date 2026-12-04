@@ -1,12 +1,13 @@
 """Run the whole v2 chain for one ZIP code and print a movement trace.
 
 From Algorithms/server:
-    python -m v2.run_trace --zip 21550 [--coverage 5] [--hours 48] [--seed 42]
+    python -m v2.run_trace --zip 21550 [--coverage 5] [--hours 48] [--seed 42] [--full-patterns]
 
 Needs CENSUS_API_KEY and internet access. The first run downloads Census
 geography, LODES commuting files and OSM tiles into server/data/v2/ (git-ignored);
-later runs reuse that cache. Writes people, homes, places, patterns and the trace
-to server/data/v2/runs/<zip>_<seed>.json.
+later runs reuse that cache. Writes the run (storage.py: meta, people, homes,
+places, moves) to server/data/v2/runs/<zip>_<seed>/; --full-patterns also writes
+the hourly snapshots.
 """
 import argparse
 import json
@@ -20,6 +21,7 @@ from .lodes import load_commute_flows, load_manifest
 from .places import load_home_points, load_places
 from .population import PopulationTotalsClient
 from .service import V2RegionService
+from .storage import person_moves, run_metadata, save_run
 from .town import generate_town, run_movement, sample_trace
 
 
@@ -36,6 +38,7 @@ def main():
     parser.add_argument('--allow-incomplete-map', action='store_true')
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--start', default='2026-10-12', help='midnight start date, default a Monday')
+    parser.add_argument('--full-patterns', action='store_true', help='also save hourly snapshots')
     args = parser.parse_args()
     if not os.environ.get('CENSUS_API_KEY'):
         raise SystemExit('Set CENSUS_API_KEY first (https://api.census.gov/data/key_signup.html).')
@@ -72,22 +75,24 @@ def main():
 
     say(f'6/6 Mesa movement for {args.hours} hours')
     start = datetime.fromisoformat(args.start)
-    patterns = run_movement(people, args.hours, start, args.seed)
+    patterns = run_movement(people, args.hours, start, args.seed, homes, places)
     trace = sample_trace(people, patterns)
     for pid, entry in trace.items():
         print(f'person {pid} ({entry["role"]}, work: {entry["work_type"]})')
-        for minute, kind, location in entry['moves'][:8]:
+        for minute, kind, location in entry['moves'][:12]:
             print(f'    {start + timedelta(minutes=minute):%a %H:%M}  {kind} {location}')
 
-    out = CACHE_DIR / 'runs'
-    out.mkdir(parents=True, exist_ok=True)
-    path = out / f'{args.zip}_{args.seed}.json'
-    path.write_text(json.dumps({
-        'map_complete': map_complete, 'map_downloads': downloads,
-        'allow_incomplete_map': args.allow_incomplete_map, 'summary': summary, 'trace': trace, 'places': places,
-        'people': [p.__dict__ for p in people], 'homes': [h.__dict__ for h in homes],
-        'patterns': patterns}))
-    say(f'Wrote {path}')
+    moves = person_moves(patterns)
+    meta = run_metadata(args.seed, start, args.hours, people, homes, places, {
+        'zip': args.zip, 'map_complete': map_complete, 'map_downloads': downloads,
+        'allow_incomplete_map': args.allow_incomplete_map, 'summary': summary, 'trace': trace})
+    folder = CACHE_DIR / 'runs' / f'{args.zip}_{args.seed}'
+    sizes = save_run(folder, meta, people, homes, places, moves)
+    snapshot_bytes = len(json.dumps(patterns, separators=(',', ':')))
+    say(f'Wrote {folder}/ (moves {sizes["moves"]:,} bytes vs {snapshot_bytes:,} for hourly snapshots)')
+    if args.full_patterns:
+        (folder / 'patterns.json').write_text(json.dumps(patterns))
+        say(f'Wrote {folder}/patterns.json')
 
 
 if __name__ == '__main__':

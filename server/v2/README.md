@@ -28,7 +28,6 @@
 
 - Exhausted Overpass failures are recorded per tile; remaining places and home tiles still run. Map results include `complete` and separate `downloads.places` / `downloads.homes` reports with failed tiles and potentially affected CBGs. Successful empty responses count as retrieved; failures are never cached.
 - Retry missing tiles by repeating `/v2/places` with the same preview ID. Successful cached tiles are reused. Incomplete inputs require `allow_incomplete_map: true` on `/v2/agents` or `/v2/town`; generated results retain the coverage report and acceptance. The CLI uses `--allow-incomplete-map` for the same explicit choice. Unexpected non-API errors remain fatal.
-
 ### Household + Agent Generation & Assignment
 
 Stage 1: draft households and people (draft_households)
@@ -83,3 +82,15 @@ Step 10. Create the records.
 Each draft becomes one Home. Each member becomes one Person with home_id, household_size and household_type.
 The role is set from the two picks. An enrolled person under 18 is a student. An employed person is a worker. An enrolled adult who isn't employed is a student. Everyone else is home.
 Result on ZIP 21550
+
+- `town.generate_town` -> `schedule.assign_anchors` (students -> random school of their `school_level`; 25% of households -> nearest place of worship).
+- `mesa_model.py` -> `schedule.DayPlanner` each hour (whole day planned per household; one seeded RNG per day, so runs repeat).
+- Weekdays -> workers at work 9-5, preschool/k12 at school 8-3, college 9-3; chance-based lunch, grocery, park, errand and community trips (odds = constants at the top of `schedule.py`).
+- Weekends -> no work or school; errands, restaurants, parks, evening social (adults); Sunday 10-12 worship as a household.
+- Kids -> stay home if an adult is home, else go along on an adult's trip (never to work or school hours); weekends, kids under 12 copy one adult's day.
+- Trip places -> one of the 10 nearest of that function (5 for parks), weighted by 1 / distance.
+- New OSM functions (`places.py`) -> worship, restaurant, social, community, park (tile cache now `_v2_`, so the first run re-downloads).
+- `run_movement(people, hours, start, seed, homes, places)` -> without homes and places only the work rule fires.
+- Random draws -> one stream per household per day (seed + home_id + date), so changing one household leaves everyone else's movement unchanged.
+- Run storage (`storage.py`) -> `server/data/v2/runs/<zip>_<seed>/` with meta (seed, start, hours, every `schedule.py` setting), people, homes, places, and moves (location changes only); `expand_moves` rebuilds the hourly snapshots exactly. `run_trace --full-patterns` also saves the snapshots.
+- Sensitivity: `python -m v2.sensitivity --demo` (or `--run <run folder>`) -> one week per run; spread across seeds, and elasticity of trips / hours away / people sharing a place when each trip probability moves ±20% (flags anything above 2).
