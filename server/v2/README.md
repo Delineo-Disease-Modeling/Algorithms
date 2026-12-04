@@ -28,3 +28,58 @@
 
 - Exhausted Overpass failures are recorded per tile; remaining places and home tiles still run. Map results include `complete` and separate `downloads.places` / `downloads.homes` reports with failed tiles and potentially affected CBGs. Successful empty responses count as retrieved; failures are never cached.
 - Retry missing tiles by repeating `/v2/places` with the same preview ID. Successful cached tiles are reused. Incomplete inputs require `allow_incomplete_map: true` on `/v2/agents` or `/v2/town`; generated results retain the coverage report and acceptance. The CLI uses `--allow-incomplete-map` for the same explicit choice. Unexpected non-API errors remain fatal.
+
+### Household + Agent Generation & Assignment
+
+Stage 1: draft households and people (draft_households)
+Inputs are one block group's Census tables.
+
+Step 1. Fix the number and type of households.
+
+The Census gives the exact number of family and nonfamily households (B11001).
+Example: 10 family and 4 nonfamily households, so 14 homes.
+Step 2. Give each household a size.
+
+Sizes come from the Census size counts (B11016), for example 4 family homes of size 2, 3 of size 3 and 3 of size 4.
+_fit_sizes uses that list of sizes directly. It drops a few at random if there are too many and draws extras in proportion to the counts if there are too few.
+Step 3. Make sizes add up to the household population.
+
+The population in households (B25008) comes from a separate table, so the sizes rarely sum to it exactly.
+Example: the sizes sum to 34 but the household population is 36, so a gap of 2.
+A positive gap adds a person to a household, one at a time. Households of size 7 or more go first, then a random home.
+A negative gap removes a person from a random home that is above its minimum (2 for family, 1 for nonfamily).
+The amount moved is logged as size_adjustment_people.
+Step 4. Choose which families have children.
+
+The Census says how many families have their own children under 18 (B11003).
+Exactly that many family households are chosen at random.
+Each one gets between 1 and size minus 1 children. Nonfamily households get none.
+Step 5. Generate the people in each household. This is where age and sex come in:
+
+The block group's Census table gives counts per sex and age bucket (B01001), for example "Female 35–39: 412".
+For each adult slot, _sample_person picks a bucket from the 18-and-over buckets. The pick is in proportion to the counts.
+It then picks a uniform whole-number age within the bucket. Children use the same method with the under-18 buckets.
+Draws are made independently, with replacement. So the age and sex mix of the whole block group matches the Census closely but not exactly.
+Step 6. Add group quarters.
+
+Total population minus household population becomes one-person homes of type group_quarters, with adults only.
+The result is a list of drafts like {'type': 'family', 'members': [('F', 41), ('M', 43), ('F', 9)]}. There are no jobs, roles or IDs at this point.
+
+Stage 2: employed and enrolled counts, locations and roles (build_population)
+Step 7. Look up the rates.
+
+For each person, the county rates for their sex and age group come from B23001 (employment, ages 16 and up) and B14003 (enrollment, ages 3 and up).
+Example: the weight for a 43-year-old man is the county employment rate for men 35–44.
+Step 8. Pick exactly the Census number of employed and enrolled.
+
+The block group totals are the Census's civilian_employed and enrolled, for example 15 employed.
+All drafted people from all households are put in one list with their weights.
+_select picks exactly that many distinct people, favoring higher weights. That is how age and sex affect who is employed, while the total stays exact.
+Step 9. Place the homes.
+
+Each household gets an OSM building point if any are left, otherwise a random point in the block group.
+Step 10. Create the records.
+
+Each draft becomes one Home. Each member becomes one Person with home_id, household_size and household_type.
+The role is set from the two picks. An enrolled person under 18 is a student. An employed person is a worker. An enrolled adult who isn't employed is a student. Everyone else is home.
+Result on ZIP 21550
