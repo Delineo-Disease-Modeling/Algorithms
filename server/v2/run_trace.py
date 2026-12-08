@@ -3,11 +3,13 @@
 From Algorithms/server:
     python -m v2.run_trace --zip 21550 [--coverage 5] [--hours 48] [--seed 42] [--full-patterns]
 
-Needs CENSUS_API_KEY and internet access. The first run downloads Census
-geography, LODES commuting files and OSM tiles into server/data/v2/ (git-ignored);
-later runs reuse that cache. Writes the run (storage.py: meta, people, homes,
-places, moves) to server/data/v2/runs/<zip>_<seed>/; --full-patterns also writes
-the hourly snapshots.
+Needs CENSUS_API_KEY and Fullstack/PostgreSQL.
+Census, geography, LODES, and OSM inputs are stored in PostgreSQL
+and reused through Fullstack.
+
+Writes run metadata, people, homes, places, and movement changes to
+server/data/v2/runs/<zip>_<seed>/.
+--full-patterns also saves hourly snapshots.
 """
 import argparse
 import json
@@ -18,6 +20,7 @@ from . import CACHE_DIR
 from .census import CensusInputsClient
 from .geography import load_selected_cbgs
 from .lodes import load_commute_flows, load_manifest
+from .osm_cache import OsmTileCache
 from .places import load_home_points, load_places
 from .population import PopulationTotalsClient
 from .service import V2RegionService
@@ -54,8 +57,9 @@ def main():
 
     say('3/6 OSM places and residential buildings')
     geometries = load_selected_cbgs(cluster)
-    places, missing, places_download = load_places(geometries, say)
-    home_points, homes_download = load_home_points(geometries, say)
+    osm_cache = OsmTileCache()
+    places, missing, places_download = load_places(geometries, say, cache=osm_cache)
+    home_points, homes_download = load_home_points(geometries, say, cache=osm_cache)
     say(f'    {len(places)} places, {sum(len(v) for v in home_points.values())} home points; '
         f'missing: {[m["field"] for m in missing] or "none"}')
 

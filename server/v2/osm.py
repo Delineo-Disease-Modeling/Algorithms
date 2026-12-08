@@ -1,22 +1,13 @@
-"""Tiled, cached Overpass queries for a selected CBG region.
-
-The region is covered by fixed 0.1-degree grid tiles. Each tile is fetched once
-and cached under server/data/v2/osm/, so overlapping regions share downloads and
-an interrupted run resumes where it stopped.
-"""
-import json
+"""Tiled Overpass queries with a shared PostgreSQL cache accessed through Fullstack."""
 import math
-from pathlib import Path
-from tempfile import NamedTemporaryFile
 
 from shapely.geometry import box
 
-from . import CACHE_DIR
+from .osm_cache import OsmTileCache
 from .overpass import BAD_QUERY, OverpassError, fetch_overpass, validate_payload
 
 TILE_DEGREES = 0.1
 CACHE_VERSION = 2   # 2: places query adds social/community amenities and leisure
-OSM_DIR = CACHE_DIR / 'osm'
 
 PLACE_AMENITIES = ('school|kindergarten|college|university|pharmacy|clinic|doctors|dentist|hospital|'
                    'place_of_worship|restaurant|cafe|fast_food|bar|pub|cinema|theatre|'
@@ -80,28 +71,7 @@ def element_point(element):
     return float(lon), float(lat)
 
 
-def _read_tile(path):
-    if not path.exists() or path.stat().st_size == 0:
-        return None
-    try:
-        return validate_payload(json.loads(path.read_text(encoding='utf-8')))
-    except (ValueError, OverpassError):
-        return None
-
-
-def _write_tile(path, payload):
-    temporary = None
-    try:
-        with NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as output:
-            temporary = Path(output.name)
-            json.dump(payload, output)
-        temporary.replace(path)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
-
-
-def fetch_tiles(kind, query_for, geometries, progress_callback=None, fetch=fetch_overpass):
+def fetch_tiles(kind, query_for, geometries, progress_callback=None, fetch=fetch_overpass, cache=None):
     """Deduplicated OSM elements for every tile touching the region.
 
     ``progress_callback(message, fraction)`` is optional; fraction runs 0..1.
@@ -109,21 +79,21 @@ def fetch_tiles(kind, query_for, geometries, progress_callback=None, fetch=fetch
     other errors still fail the job. Failed tiles are never cached.
     """
     tiles = tiles_for(geometries)
-    OSM_DIR.mkdir(parents=True, exist_ok=True)
+    cache = cache if cache is not None else OsmTileCache()
     elements = {}
     report = {"total_tiles": len(tiles), "successful_tiles": 0, "failed_tiles": []}
     for index, (i, j) in enumerate(tiles):
         label = f'OSM {kind} tile {index + 1}/{len(tiles)}'
-        path = OSM_DIR / f'{kind}_v{CACHE_VERSION}_{TILE_DEGREES}_{i}_{j}.json'
-        payload = _read_tile(path)
+        key = {'kind': kind, 'tileX': i, 'tileY': j, 'tileSize': str(TILE_DEGREES), 'queryVersion': CACHE_VERSION}
+        payload = cache.read(key)
         if progress_callback:
-            progress_callback(f'{label}: using cache' if payload is not None else f'{label}: downloading...', index / max(len(tiles), 1))
+            progress_callback(f'{label}: using database cache' if payload is not None else f'{label}: downloading...', index / max(len(tiles), 1))
         if payload is None:
             options = {}
             if fetch is fetch_overpass and progress_callback:
                 options['progress_callback'] = lambda message: progress_callback(f'{label}: {message}', index / max(len(tiles), 1))
             try:
-                payload = fetch(query_for(tile_bounds(i, j)), min_elements=0, **options)
+                download = fetch(query_for(tile_bounds(i, j)), min_elements=0, **options)
             except OverpassError as exc:
                 if exc.reason == BAD_QUERY:
                     raise
@@ -137,7 +107,10 @@ def fetch_tiles(kind, query_for, geometries, progress_callback=None, fetch=fetch
                 if progress_callback:
                     progress_callback(f'{label} failed ({exc.reason}); continuing with remaining tiles.', (index + 1) / len(tiles))
                 continue
-            _write_tile(path, {'elements': payload['elements']})
+            payload = validate_payload(download.payload)
+            cache.save(key, download)
+            if progress_callback:
+                progress_callback(f'{label}: saved to database', (index + 1) / len(tiles))
         report['successful_tiles'] += 1
         for element in payload['elements']:
             elements[(element.get('type'), element.get('id'))] = element

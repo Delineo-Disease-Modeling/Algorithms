@@ -31,8 +31,8 @@ def setup(monkeypatch):
         'region_metadata': {'method': 'v2'}, 'cluster': ['a'], 'population_by_cbg': {'a': 10}})
     service = V2RegionService(store, SimpleNamespace(api_key='test'))
     monkeypatch.setattr(module, 'load_selected_cbgs', lambda cluster: {'a': 'polygon'})
-    monkeypatch.setattr(module, 'load_places', lambda *args: ([{'cbg': 'a', 'function': 'school'}], [], download()))
-    monkeypatch.setattr(module, 'load_home_points', lambda *args: ({'a': [(1, 2)]}, download()))
+    monkeypatch.setattr(module, 'load_places', lambda *args, **kwargs: ([{'cbg': 'a', 'function': 'school'}], [], download()))
+    monkeypatch.setattr(module, 'load_home_points', lambda *args, **kwargs: ({'a': [(1, 2)]}, download()))
     app = Flask(__name__)
     app.register_blueprint(create_blueprint(service))
     return service, store, app.test_client(), preview_id
@@ -64,9 +64,9 @@ def test_agents_use_retained_points_without_running_movement(setup, monkeypatch)
     service, store, client, preview_id = setup
     places_id = service.start_places_job(preview_id)
     census_id = add_census(store, preview_id)
-    monkeypatch.setattr(module, 'load_home_points', lambda *args: pytest.fail('Must reuse map artifact'))
+    monkeypatch.setattr(module, 'load_home_points', lambda *args, **kwargs: pytest.fail('Must reuse map artifact'))
     monkeypatch.setattr(module, 'load_manifest', lambda: {})
-    monkeypatch.setattr(module, 'load_commute_flows', lambda *args: {})
+    monkeypatch.setattr(module, 'load_commute_flows', lambda *args, **kwargs: {})
     monkeypatch.setattr(town, 'run_movement', lambda *args, **kwargs: pytest.fail('Must not run movement'))
 
     def generate(census, geometries, places, homes, flows, seed, progress):
@@ -98,7 +98,7 @@ def test_map_failure_can_retry_without_losing_census(setup, monkeypatch):
     census_id = add_census(store, preview_id)
     original = module.load_places
 
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise RuntimeError('Map service unavailable')
 
     monkeypatch.setattr(module, 'load_places', fail)
@@ -115,7 +115,7 @@ def test_map_failure_can_retry_without_losing_census(setup, monkeypatch):
 def test_partial_map_runs_homes_and_requires_explicit_acceptance(setup, monkeypatch, path):
     from v2 import town
     service, store, client, preview_id = setup
-    monkeypatch.setattr(module, 'load_places', lambda *args: ([], [], download(True)))
+    monkeypatch.setattr(module, 'load_places', lambda *args, **kwargs: ([], [], download(True)))
     places_id = service.start_places_job(preview_id)
     result = store.get_result(places_id)
     assert result['complete'] is False
@@ -130,8 +130,8 @@ def test_partial_map_runs_homes_and_requires_explicit_acceptance(setup, monkeypa
     assert client.post(path, json={**body, 'allow_incomplete_map': False}).status_code == 409
     assert client.post(path, json={**body, 'allow_incomplete_map': 'true'}).status_code == 400
     monkeypatch.setattr(module, 'load_manifest', lambda: {})
-    monkeypatch.setattr(module, 'load_commute_flows', lambda *args: {})
-    monkeypatch.setattr(town, 'generate_town', lambda *args: ([], [], {'population': {}, 'commute': {}}))
+    monkeypatch.setattr(module, 'load_commute_flows', lambda *args, **kwargs: {})
+    monkeypatch.setattr(town, 'generate_town', lambda *args, **kwargs: ([], [], {'population': {}, 'commute': {}}))
     monkeypatch.setattr(town, 'run_movement', lambda *args, **kwargs: {})
     accepted = client.post(path, json={**body, 'allow_incomplete_map': True})
     assert accepted.status_code == 200
@@ -143,8 +143,8 @@ def test_partial_map_runs_homes_and_requires_explicit_acceptance(setup, monkeypa
 
 def test_no_tiles_retrieved_still_returns_explicit_incomplete_result(setup, monkeypatch):
     service, store, client, preview_id = setup
-    monkeypatch.setattr(module, 'load_places', lambda *args: ([], [], download(True)))
-    monkeypatch.setattr(module, 'load_home_points', lambda *args: ({}, download(True)))
+    monkeypatch.setattr(module, 'load_places', lambda *args, **kwargs: ([], [], download(True)))
+    monkeypatch.setattr(module, 'load_home_points', lambda *args, **kwargs: ({}, download(True)))
     job = service.start_places_job(preview_id)
     result = store.get_result(job)
     assert result['complete'] is False

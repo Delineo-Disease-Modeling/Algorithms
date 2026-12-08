@@ -2,6 +2,7 @@ import pytest
 from shapely.geometry import box
 
 from v2 import osm
+from v2.overpass import OverpassDownload
 from v2.places import classify_tags, load_home_points, load_places
 
 CBG = '240230001001'
@@ -20,17 +21,34 @@ def elements():
     ]
 
 
+@pytest.fixture(autouse=True)
+def memory_cache(monkeypatch):
+    class Cache:
+        def __init__(self):
+            self.rows = {}
+        def read(self, key):
+            return self.rows.get(tuple(key.values()))
+        def save(self, key, download):
+            self.rows[tuple(key.values())] = download.payload
+    cache = Cache()
+    monkeypatch.setattr(osm, 'OsmTileCache', lambda: cache)
+    return cache
+
+
+def downloaded(payload):
+    return OverpassDownload(payload, 'https://example.test/api', '2026-12-01T00:00:00+00:00')
+
+
 @pytest.fixture
 def fake_fetch(tmp_path, monkeypatch):
-    monkeypatch.setattr(osm, 'OSM_DIR', tmp_path)
     calls = []
 
     def fetch(query, min_elements=0):
         calls.append(query)
         if 'building' in query:
-            return {'elements': [{'type': 'way', 'id': 9, 'center': {'lat': 39.405, 'lon': -79.415}},
-                                 {'type': 'way', 'id': 10, 'center': {'lat': 39.406, 'lon': -79.405}}]}
-        return {'elements': elements()}
+            return downloaded({'elements': [{'type': 'way', 'id': 9, 'center': {'lat': 39.405, 'lon': -79.415}},
+                                 {'type': 'way', 'id': 10, 'center': {'lat': 39.406, 'lon': -79.405}}]})
+        return downloaded({'elements': elements()})
 
     fetch.calls = calls
     return fetch
@@ -59,9 +77,8 @@ def test_load_home_points(fake_fetch):
     assert points == {CBG: [(-79.415, 39.405)], OTHER: [(-79.405, 39.406)]}
 
 
-def test_failed_tile_does_not_stop_remaining_tiles_or_cache_empty_failure(tmp_path, monkeypatch):
+def test_failed_tile_does_not_stop_remaining_tiles_or_cache_empty_failure(tmp_path, monkeypatch, memory_cache):
     from v2.overpass import OverpassError
-    monkeypatch.setattr(osm, 'OSM_DIR', tmp_path)
     geometries = {'a': box(0.01, 0.01, 0.29, 0.09)}
     calls = []
     failing = [True]
@@ -70,7 +87,7 @@ def test_failed_tile_does_not_stop_remaining_tiles_or_cache_empty_failure(tmp_pa
         calls.append(query)
         if query == '0.1' and failing[0]:
             raise OverpassError('timeout', 'Timed out')
-        return {'elements': []}
+        return downloaded({'elements': []})
 
     query = lambda bounds: str(bounds[1])
     elements, report = osm.fetch_tiles('places', query, geometries, fetch=fetch)
@@ -79,7 +96,7 @@ def test_failed_tile_does_not_stop_remaining_tiles_or_cache_empty_failure(tmp_pa
     assert report['successful_tiles'] == 2  # empty successful responses count
     assert report['failed_tiles'][0]['affected_cbgs'] == ['a']
     assert report['failed_tiles'][0]['tile'] == [1, 0]
-    assert len(list(tmp_path.glob('*.json'))) == 2
+    assert len(memory_cache.rows) == 2
     failing[0] = False
     calls.clear()
     _, report = osm.fetch_tiles('places', query, geometries, fetch=fetch)
@@ -90,7 +107,6 @@ def test_failed_tile_does_not_stop_remaining_tiles_or_cache_empty_failure(tmp_pa
 
 def test_empty_region_is_distinguished_from_unknown_coverage(tmp_path, monkeypatch):
     from v2.overpass import OverpassError
-    monkeypatch.setattr(osm, 'OSM_DIR', tmp_path)
 
     def fail(query, **kwargs):
         raise OverpassError('timeout', 'Timed out')
@@ -98,13 +114,12 @@ def test_empty_region_is_distinguished_from_unknown_coverage(tmp_path, monkeypat
     _, missing, report = load_places(POLYGONS, fetch=fail)
     assert report['successful_tiles'] == 0
     assert all(field['reason'] == 'coverage_unknown' for field in missing)
-    _, missing, report = load_places(POLYGONS, fetch=lambda *args, **kwargs: {'elements': []})
+    _, missing, report = load_places(POLYGONS, fetch=lambda *args, **kwargs: downloaded({'elements': []}))
     assert not report['failed_tiles']
     assert all(field['reason'] == 'none_in_region' for field in missing)
 
 
 def test_unexpected_errors_remain_fatal(tmp_path, monkeypatch):
-    monkeypatch.setattr(osm, 'OSM_DIR', tmp_path)
 
     def broken(query, **kwargs):
         raise ValueError('Programming error')
@@ -115,10 +130,32 @@ def test_unexpected_errors_remain_fatal(tmp_path, monkeypatch):
 
 def test_rejected_query_remains_fatal(tmp_path, monkeypatch):
     from v2.overpass import OverpassError
-    monkeypatch.setattr(osm, 'OSM_DIR', tmp_path)
 
     def rejected(query, **kwargs):
         raise OverpassError('bad_query', 'Query rejected')
 
     with pytest.raises(OverpassError, match='Query rejected'):
         load_places(POLYGONS, fetch=rejected)
+
+
+def test_database_save_failure_is_fatal_and_not_a_missing_osm_tile(memory_cache, monkeypatch):
+    from v2.osm_cache import OsmCacheError
+
+    def fail(*args):
+        raise OsmCacheError('Database unavailable')
+
+    monkeypatch.setattr(memory_cache, 'save', fail)
+    with pytest.raises(OsmCacheError, match='Database unavailable'):
+        load_places(POLYGONS, fetch=lambda *args, **kwargs: downloaded({'elements': []}))
+    assert memory_cache.rows == {}
+
+
+def test_database_read_failure_does_not_trigger_download(memory_cache, monkeypatch):
+    from v2.osm_cache import OsmCacheError
+
+    def fail(*args):
+        raise OsmCacheError('Database unavailable')
+
+    monkeypatch.setattr(memory_cache, 'read', fail)
+    with pytest.raises(OsmCacheError):
+        load_places(POLYGONS, fetch=lambda *args, **kwargs: pytest.fail('Must not fetch on storage error'))

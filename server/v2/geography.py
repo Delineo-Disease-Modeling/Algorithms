@@ -1,9 +1,13 @@
 """Pinned Census geometry, independent of the legacy 2016 shapefile loader."""
 from functools import lru_cache
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from zipfile import ZipFile
 
 import geopandas as gpd
 
-from . import CACHE_DIR, download_cached
+from . import GEOGRAPHY_YEAR, download_cached
+from .data_store import V2DataStore
 from .lodes import STATE_ABBRS
 
 # TIGER 2021 publishes the 2020 Census geography (TIGER 2020 ZCTAs are 2010).
@@ -11,13 +15,31 @@ TIGER_RELEASE = 2021
 TIGER_ROOT = f'https://www2.census.gov/geo/tiger/TIGER{TIGER_RELEASE}'
 
 
+def load_archive(kind, scope, url):
+    """Persist whole archives in PostgreSQL; local files live only during parsing."""
+    key = {'kind': kind, 'scope': scope, 'releaseYear': TIGER_RELEASE, 'geographyYear': GEOGRAPHY_YEAR}
+    store = V2DataStore()
+    with TemporaryDirectory(prefix='delineo-geography-') as directory:
+        path = Path(directory) / 'archive.zip'
+        cached = store.geography_read(key, path)
+        if not cached:
+            path.unlink(missing_ok=True)
+            download_cached(url, path)
+        with ZipFile(path) as archive:
+            if archive.testzip() is not None:
+                raise ValueError('Corrupt Census geography archive.')
+        frame = gpd.read_file(path).to_crs('EPSG:4326')
+        required = {'ZCTA': {'ZCTA5CE20'}, 'STATE': {'STATEFP', 'STUSPS'}, 'BLOCK_GROUP': {'GEOID'}}[kind]
+        if frame.empty or not required <= set(frame.columns) or frame.geometry.isna().any():
+            raise ValueError('Invalid Census geography archive.')
+        if not cached:
+            store.geography_save(key, path)
+        return frame
+
+
 @lru_cache(maxsize=1)
 def _zctas():
-    path = download_cached(
-        f'{TIGER_ROOT}/ZCTA520/tl_2021_us_zcta520.zip',
-        CACHE_DIR / 'geography' / 'tl_2021_us_zcta520.zip',
-    )
-    return gpd.read_file(path).to_crs('EPSG:4326')
+    return load_archive('ZCTA', 'us', f'{TIGER_ROOT}/ZCTA520/tl_2021_us_zcta520.zip')
 
 
 def load_zcta(zip_code):
@@ -30,11 +52,7 @@ def load_zcta(zip_code):
 
 @lru_cache(maxsize=1)
 def _states():
-    path = download_cached(
-        f'{TIGER_ROOT}/STATE/tl_2021_us_state.zip',
-        CACHE_DIR / 'geography' / 'tl_2021_us_state.zip',
-    )
-    return gpd.read_file(path).to_crs('EPSG:4326')
+    return load_archive('STATE', 'us', f'{TIGER_ROOT}/STATE/tl_2021_us_state.zip')
 
 
 def find_intersecting_states(zcta):
@@ -65,8 +83,7 @@ def state_fips_for_states(abbreviations):
 @lru_cache(maxsize=8)
 def load_state_cbgs(state_fips):
     name = f'tl_2021_{state_fips}_bg.zip'
-    path = download_cached(f'{TIGER_ROOT}/BG/{name}', CACHE_DIR / 'geography' / name)
-    frame = gpd.read_file(path).to_crs('EPSG:4326')
+    frame = load_archive('BLOCK_GROUP', state_fips, f'{TIGER_ROOT}/BG/{name}')
     frame['GEOID'] = frame['GEOID'].astype(str).str.zfill(12)
     return frame
 

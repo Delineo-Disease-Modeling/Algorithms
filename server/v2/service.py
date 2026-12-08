@@ -54,12 +54,13 @@ def ensure_lodes_ready(required_states, progress_callback):
 
 
 class V2RegionService:
-    def __init__(self, clustering_store, population_client):
+    def __init__(self, clustering_store, population_client, osm_cache=None):
         self.clustering_store = clustering_store
         self.population_client = population_client
         # Per-job generation inputs and outputs. Kept out of the progress store because its result
         # is streamed to the browser. In memory only: cleared on server restart.
         self.artifacts = {}
+        self.osm_cache = osm_cache
 
     def _require(self, job_id, stage):
         result = self.clustering_store.get_result(job_id)
@@ -97,8 +98,8 @@ class V2RegionService:
         def work(cid, progress):
             progress('Loading region boundaries...', 2)
             geometries = load_selected_cbgs(preview['cluster'])
-            places, missing, places_download = load_places(geometries, lambda m, f: progress(m, 5 + int(45 * f)))
-            home_points, homes_download = load_home_points(geometries, lambda m, f: progress(m, 50 + int(45 * f)))
+            places, missing, places_download = load_places(geometries, lambda m, f: progress(m, 5 + int(45 * f)), cache=self.osm_cache)
+            home_points, homes_download = load_home_points(geometries, lambda m, f: progress(m, 50 + int(45 * f)), cache=self.osm_cache)
             complete = not (places_download['failed_tiles'] or homes_download['failed_tiles'])
             downloads = {'places': places_download, 'homes': homes_download}
             self.artifacts[cid] = {'places': places, 'home_points': home_points}
@@ -166,7 +167,7 @@ class V2RegionService:
 
         def run():
             try:
-                client = CensusInputsClient(api_key=self.population_client.api_key)
+                client = CensusInputsClient(api_key=self.population_client.api_key, store=self.population_client.store)
                 census = client.prepare(
                     preview['cluster'], preview['population_by_cbg'],
                     lambda message, pct: self.clustering_store.update(cid, message, pct),

@@ -1,20 +1,18 @@
 """ACS population totals for v2 previews, independent of legacy household code."""
-import json
 import os
 import re
-from pathlib import Path
-from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
 
 import requests
 
-from . import CACHE_DIR
+from .data_store import V2DataStore
 
 
 class PopulationTotalsClient:
     ACS_YEAR = 2023
 
-    def __init__(self, api_key=None):
+    def __init__(self, api_key=None, store=None):
+        self.store = store or V2DataStore()
         self.api_key = (api_key or os.environ.get('CENSUS_API_KEY') or '').strip()
 
     def pull_cbg_population_totals(self, cbg_ids) -> dict[str, int]:
@@ -26,19 +24,12 @@ class PopulationTotalsClient:
         wanted = set(cbg_ids)
         if any(not isinstance(cbg, str) or not re.fullmatch(r'[0-9]{12}', cbg) for cbg in wanted):
             raise ValueError('Expected twelve-digit CBG identifiers.')
-        cache = CACHE_DIR / 'census' / f'acs5_{self.ACS_YEAR}'
-        cache.mkdir(parents=True, exist_ok=True)
         result = {}
         for county_geoid in sorted({cbg[:5] for cbg in wanted}):
-            path = cache / f'{county_geoid}_population.json'
-            fetched = not path.exists()
-            if fetched:
-                rows = self.fetch_table({
-                    'get': 'NAME,B01003_001E', 'for': 'block group:*',
-                    'in': f'state:{county_geoid[:2]} county:{county_geoid[2:]} tract:*',
-                }, county_geoid)
-            else:
-                rows = json.loads(path.read_text())
+            key, rows, fetched = self.read_table({
+                'get': 'NAME,B01003_001E', 'for': 'block group:*',
+                'in': f'state:{county_geoid[:2]} county:{county_geoid[2:]} tract:*',
+            }, county_geoid)
             required = {'state', 'county', 'tract', 'block group', 'B01003_001E'}
             if not isinstance(rows, list) or not rows or not isinstance(rows[0], list) or not required <= set(rows[0]):
                 raise ValueError(f'Invalid Census response for county {county_geoid}.')
@@ -62,7 +53,7 @@ class PopulationTotalsClient:
                     raise ValueError(f'Population unavailable for CBG {cbg}; check ACS/geography compatibility.')
                 result[cbg] = population
             if fetched:
-                self.save_table(path, rows)
+                self.save_table(key, rows)
         return result
 
     def fetch_table(self, params, county_geoid):
@@ -100,15 +91,14 @@ class PopulationTotalsClient:
             ) from None
         return rows
 
-    @staticmethod
-    def save_table(path, rows):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = None
-        try:
-            with NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as output:
-                temporary = Path(output.name)
-                json.dump(rows, output)
-            temporary.replace(path)
-        finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
+    def read_table(self, params, county):
+        params = {**params, 'get': ','.join(sorted(set(params['get'].split(','))))}
+        key = {'year': self.ACS_YEAR, 'dataset': 'acs/acs5', 'query': params}
+        rows = self.store.census_read(key)
+        fetched = rows is None
+        if fetched:
+            rows = self.fetch_table(params, county)
+        return key, rows, fetched
+
+    def save_table(self, key, rows):
+        self.store.census_save(key, rows)

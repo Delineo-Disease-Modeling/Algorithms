@@ -19,8 +19,10 @@ def test_timeout_moves_to_next_mirror_before_retrying_first():
             raise TimeoutError()
         return BytesIO(json.dumps({'elements': []}).encode())
 
-    assert fetch_overpass('query', endpoints=ENDPOINTS, opener=opener,
-                          progress_callback=messages.append)['elements'] == []
+    result = fetch_overpass('query', endpoints=ENDPOINTS, opener=opener, progress_callback=messages.append)
+    assert result.payload['elements'] == []
+    assert result.source == ENDPOINTS[1]
+    assert result.fetched_at.endswith('+00:00')
     assert requests == list(ENDPOINTS[:2])
     assert any('attempt 2/9' in message for message in messages)
     assert any('60s' in message for message in messages)

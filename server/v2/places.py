@@ -78,14 +78,14 @@ def _assign_cbg(rows, geometries):
     return [{**rows[index], 'cbg': cbg} for index, cbg in zip(joined.index, joined['cbg'])]
 
 
-def load_places(geometries, progress_callback=None, fetch=fetch_overpass):
+def load_places(geometries, progress_callback=None, fetch=fetch_overpass, cache=None):
     """Classified OSM places inside the selected CBGs, sorted for stable ids.
 
     Returns (places, missing_fields, download_report). Each place dict has osm_id, name, function,
     school_level, latitude, longitude, cbg, street_address and postal_code.
     """
     rows, seen = [], set()
-    elements, download = fetch_tiles('places', places_query, geometries, progress_callback, fetch)
+    elements, download = fetch_tiles('places', places_query, geometries, progress_callback, fetch, cache)
     for element in elements:
         tags = element.get('tags') or {}
         classified = classify_tags(tags)
@@ -114,10 +114,10 @@ def load_places(geometries, progress_callback=None, fetch=fetch_overpass):
     return places, missing, download
 
 
-def load_home_points(geometries, progress_callback=None, fetch=fetch_overpass):
+def load_home_points(geometries, progress_callback=None, fetch=fetch_overpass, cache=None):
     """Return (CBG -> sorted residential points, download_report)."""
     rows, seen = [], set()
-    elements, download = fetch_tiles('homes', homes_query, geometries, progress_callback, fetch)
+    elements, download = fetch_tiles('homes', homes_query, geometries, progress_callback, fetch, cache)
     for element in elements:
         point = element_point(element)
         if point is None or (element['type'], element['id']) in seen:

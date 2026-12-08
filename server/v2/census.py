@@ -1,9 +1,7 @@
 """Prepare ACS demographic inputs for an already-confirmed CBG selection."""
-import json
 import re
 
 from cbg_demographics import B01001_SEX_AGE_BUCKETS
-from . import CACHE_DIR
 from .population import PopulationTotalsClient
 
 SEX_AGE_BUCKETS = [
@@ -122,7 +120,6 @@ def optional_count(value, location, field, code, missing_fields):
 class CensusInputsClient(PopulationTotalsClient):
     def load_counts(self, county, name, codes, selected=None, version=1):
         """Cache county batches; return only selected CBGs or one county row."""
-        cache = CACHE_DIR / 'census' / f'acs5_{self.ACS_YEAR}'
         result = {}
         codes = list(dict.fromkeys(codes))
         geography = ({'for': 'block group:*',
@@ -132,8 +129,7 @@ class CensusInputsClient(PopulationTotalsClient):
         expected = selected if selected is not None else {county}
         for offset in range(0, len(codes), 50):
             batch = codes[offset:offset + 50]
-            path = cache / f'{county}_{name}_v{version}_{offset // 50}.json'
-            table = json.loads(path.read_text()) if path.exists() else self.fetch_table(
+            key, table, fetched = self.read_table(
                 {'get': ','.join(batch), **geography}, county)
             geo_fields = ['state', 'county'] + (['tract', 'block group'] if selected is not None else [])
             rows = table_rows(table, [*geo_fields, *batch], county)
@@ -150,8 +146,8 @@ class CensusInputsClient(PopulationTotalsClient):
                 })
             if seen != expected:
                 raise ValueError(f'ACS {self.ACS_YEAR} {name} missing for: {sorted(expected - seen)[:10]}. Check geography compatibility.')
-            if not path.exists():
-                self.save_table(path, table)
+            if fetched:
+                self.save_table(key, table)
         return result
 
     def prepare(self, cbg_ids, populations, progress_callback):
@@ -159,7 +155,6 @@ class CensusInputsClient(PopulationTotalsClient):
         if not wanted or any(not re.fullmatch(r'[0-9]{12}', cbg) for cbg in wanted):
             raise ValueError('Expected twelve-digit CBG identifiers.')
         counties = sorted({cbg[:5] for cbg in wanted})
-        cache = CACHE_DIR / 'census' / f'acs5_{self.ACS_YEAR}'
         blocks, county_distributions = {}, {}
         missing_fields = []
         for index, county in enumerate(counties):
@@ -167,8 +162,7 @@ class CensusInputsClient(PopulationTotalsClient):
                               5 + int(85 * index / len(counties)))
             selected = {cbg for cbg in wanted if cbg.startswith(county)}
             age_codes = [code for code, _ in SEX_AGE_BUCKETS]
-            path = cache / f'{county}_sex_age_v1.json'
-            table = json.loads(path.read_text()) if path.exists() else self.fetch_table({
+            key, table, fetched = self.read_table({
                 'get': ','.join(age_codes), 'for': 'block group:*',
                 'in': f'state:{county[:2]} county:{county[2:]} tract:*',
             }, county)
@@ -191,8 +185,8 @@ class CensusInputsClient(PopulationTotalsClient):
             missing = selected - blocks.keys()
             if missing:
                 raise ValueError(f'ACS {self.ACS_YEAR} demographics missing for CBGs: {sorted(missing)[:10]}. Check geography compatibility.')
-            if not path.exists():
-                self.save_table(path, table)
+            if fetched:
+                self.save_table(key, table)
 
             progress_callback(f'Loading household, employment and enrollment counts for county {county}...',
                               10 + int(85 * index / len(counties)))
