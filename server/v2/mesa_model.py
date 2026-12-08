@@ -50,8 +50,12 @@ class TownModel(Model):
             'homes': homes, 'places': places}
 
 
-def run_patterns(people, start, hours, seed=42, homes=None, places=None):
+def run_patterns(people, start, hours, seed=42, homes=None, places=None, progress_callback=None):
+    if progress_callback:
+        progress_callback('Creating Mesa person agents...', 0)
     model = TownModel(people, start, seed, homes, places)
-    for _ in range(hours):
+    for hour in range(hours):
         model.step()
+        if progress_callback:
+            progress_callback(f'Running Mesa schedule: hour {hour + 1} of {hours}', (hour + 1) / hours)
     return model.patterns

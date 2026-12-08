@@ -15,24 +15,31 @@ from .schedule import assign_anchors
 def generate_town(census, geometries, places, home_points, flows, seed=42, progress_callback=None):
     """People and homes with workplaces attached. Returns (people, homes, summary)."""
     people, homes, population_summary = build_population(
-        census, geometries, home_points, seed, progress_callback)
+        census, geometries, home_points, seed,
+        (lambda message, fraction: progress_callback(message, fraction * 0.7)) if progress_callback else None)
+    if progress_callback:
+        progress_callback('Assigning workplaces from commuting flows...', 0.72)
     assignments, commute_summary = assign_workplaces(
         worker_counts(people), flows, places, set(census['block_groups']), seed)
     people = attach_workplaces(people, assignments)
+    if progress_callback:
+        progress_callback('Assigning school and household worship anchors...', 0.88)
     people, anchor_summary = assign_anchors(people, homes, places, seed)
     summary = {'population': population_summary, 'commute': commute_summary,
                'anchors': anchor_summary, 'places': len(places)}
+    if progress_callback:
+        progress_callback('People, households and anchors ready.', 1.0)
     return people, homes, summary
 
 
-def run_movement(people, hours=48, start=datetime(2026, 10, 12), seed=42, homes=None, places=None):
+def run_movement(people, hours=48, start=datetime(2026, 10, 12), seed=42, homes=None, places=None, progress_callback=None):
     """Run the Mesa model. ``start`` should be midnight; the default is a Monday.
 
     Pass homes and places so errand, school and social trips have somewhere to go;
     without them only the work rule fires.
     """
     from .mesa_model import run_patterns   # Mesa is only needed for this step
-    return run_patterns(people, start, hours, seed, homes, places)
+    return run_patterns(people, start, hours, seed, homes, places, progress_callback)
 
 
 def sample_trace(people, patterns, workers=5, others=2):

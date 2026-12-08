@@ -151,3 +151,59 @@ def test_no_tiles_retrieved_still_returns_explicit_incomplete_result(setup, monk
     assert result['downloads']['places']['successful_tiles'] == 0
     assert result['downloads']['homes']['successful_tiles'] == 0
     assert service.artifacts[job] == {'places': [], 'home_points': {}}
+
+
+def test_town_runs_real_mesa_and_reports_hourly_progress(setup, monkeypatch):
+    from test_v2_schedule import anchored, PLACES
+    from v2 import town
+    from v2.storage import expand_moves
+
+    service, store, client, preview_id = setup
+    places_id = service.start_places_job(preview_id)
+    service.artifacts[places_id]['places'] = PLACES
+    census_id = add_census(store, preview_id)
+    people, homes = anchored()
+    monkeypatch.setattr(module, 'load_manifest', lambda: {})
+    monkeypatch.setattr(module, 'load_commute_flows', lambda *a, **kw: {})
+    monkeypatch.setattr(town, 'generate_town', lambda *a, **kw: (
+        people, homes, {'population': {}, 'commute': {}}))
+    response = client.post('/v2/town', json={
+        'places_id': places_id, 'census_id': census_id, 'hours': 12})
+    job = response.json['clustering_id']
+    result = store.get_result(job)
+    assert result['stage'] == 'town' and result['hours'] == 12
+    activity = client.get(f'/v2/town/{job}/activity')
+    assert activity.status_code == 200
+    assert len(activity.json['frames']) == 12
+    assert sum(activity.json['frames'][0][key] for key in ('home', 'work', 'school', 'other')) == len(people)
+    assert client.get('/v2/town/999999/activity').status_code == 404
+    assert result['sample_trace']
+    patterns = expand_moves(service.artifacts[job]['moves'], 12)
+    assert len(patterns) == 12
+    for step in patterns.values():
+        members = [pid for bucket in step.values() for ids in bucket.values() for pid in ids]
+        assert sorted(members) == sorted(p.person_id for p in people)
+    events = store.events_since(job)[0]
+    messages = [event['message'] for event in events]
+    assert 'Creating Mesa person agents...' in messages
+    assert 'Running Mesa schedule: hour 12 of 12' in messages
+    assert events[-1]['done'] and events[-1]['progress'] == 100
+
+
+def test_movement_failure_is_reported_without_success(setup, monkeypatch):
+    from v2 import town
+    service, store, client, preview_id = setup
+    places_id = service.start_places_job(preview_id)
+    census_id = add_census(store, preview_id)
+    monkeypatch.setattr(module, 'load_manifest', lambda: {})
+    monkeypatch.setattr(module, 'load_commute_flows', lambda *a, **kw: {})
+    monkeypatch.setattr(town, 'generate_town', lambda *a, **kw: ([], [], {'population': {}, 'commute': {}}))
+    def fail(*args, **kwargs):
+        raise RuntimeError('Movement failed')
+    monkeypatch.setattr(town, 'run_movement', fail)
+    response = client.post('/v2/town', json={'places_id': places_id, 'census_id': census_id})
+    job = response.json['clustering_id']
+    assert store.get_result(job) is None
+    assert job not in service.artifacts
+    terminal = store.events_since(job)[0][-1]
+    assert terminal['error'] and terminal['message'] == 'Movement failed'

@@ -149,7 +149,11 @@ class V2RegionService:
             summary['home_count'] = len(homes)
             if hours is not None:
                 progress(f'Running Mesa movement for {hours} hours...', 70)
-            patterns = run_movement(people, hours, seed=seed, homes=homes, places=places) if hours is not None else {}
+            patterns = run_movement(
+                people, hours, seed=seed, homes=homes, places=places,
+                progress_callback=lambda m, f: progress(m, 70 + int(25 * f)),
+            ) if hours is not None else {}
+            progress('Preparing movement output and sample traces...', 97)
             # Movement kept as moves (storage.py); storage.expand_moves rebuilds snapshots.
             self.artifacts[cid] = {'people': people, 'homes': homes, 'moves': person_moves(patterns),
                                    'hours': hours, 'seed': seed}
@@ -157,9 +161,22 @@ class V2RegionService:
                       'map_complete': places_result['complete'], 'map_downloads': places_result['downloads'],
                       'allow_incomplete_map': allow_incomplete_map,
                       'summary': summary, 'sample_trace': sample_trace(people, patterns) if hours is not None else {}}
-            self.clustering_store.update(cid, 'Town ready' if hours is not None else 'Agents ready', 100, done=True, result=result)
+            self.clustering_store.update(cid, 'Town and Mesa schedule complete' if hours is not None else 'Agents ready', 100, done=True, result=result)
 
         return self._start_job('town', work)
+
+    def get_activity(self, job_id):
+        result = self._require(job_id, 'town')
+        artifact = self.artifacts.get(job_id)
+        places = (self.artifacts.get(result['places_id']) or {}).get('places')
+        if artifact is None or places is None:
+            raise ValueError('Run output is unavailable. Generate the town again.')
+        if 'activity' not in artifact:
+            from .activity import build_activity
+            artifact['activity'] = build_activity(
+                artifact['people'], artifact['homes'], places,
+                artifact['moves'], artifact['hours'])
+        return artifact['activity']
 
     def start_population_job(self, preview_id, seed):
         preview = self._require_preview(preview_id)

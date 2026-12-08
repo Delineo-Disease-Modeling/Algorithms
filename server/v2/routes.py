@@ -78,4 +78,11 @@ def create_blueprint(service):
         except ValueError as exc:
             return jsonify(message=str(exc)), 409
 
+    @blueprint.get('/town/<int:job_id>/activity')
+    def activity(job_id):
+        try:
+            return jsonify(service.get_activity(job_id))
+        except ValueError as exc:
+            return jsonify(message=str(exc)), 404
+
     return blueprint
