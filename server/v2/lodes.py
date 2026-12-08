@@ -1,10 +1,8 @@
 """One-hop region expansion from cached LODES primary-job OD flows."""
-import json
 from collections import Counter
 
-import pandas as pd
-
-from . import CACHE_DIR, GEOGRAPHY_YEAR, LODES_JOB_TYPE, LODES_RELEASE, LODES_YEAR
+from .data_store import V2DataStore
+from . import GEOGRAPHY_YEAR, LODES_JOB_TYPE, LODES_RELEASE, LODES_YEAR
 
 PREPARATION_VERSION = 1
 CACHE_SIGNATURE = {
@@ -15,69 +13,52 @@ CACHE_SIGNATURE = {
 COMMUTING_COVERAGE_TARGET = 0.05
 # Coverage claim is for the 50 states and DC, not territories.
 STATE_ABBRS = tuple('al ak az ar ca co ct de dc fl ga hi id il in ia ks ky la me md ma mi mn ms mo mt ne nv nh nj nm ny nc nd oh ok or pa ri sc sd tn tx ut vt va wa wv wi wy'.split())
-LODES_DIR = CACHE_DIR / 'lodes' / f'{LODES_RELEASE}_{LODES_YEAR}_{LODES_JOB_TYPE}'
+
+
+def database_signature():
+    return {'release': LODES_RELEASE, 'year': LODES_YEAR, 'jobType': LODES_JOB_TYPE,
+            'geographyYear': GEOGRAPHY_YEAR, 'preparationVersion': PREPARATION_VERSION}
 
 
 def load_manifest():
-    path = LODES_DIR / 'manifest.json'
-    if not path.exists():
-        raise ValueError('LODES cache is not prepared. From Algorithms/server run python -m v2.prepare_lodes.')
-    manifest = json.loads(path.read_text())
-    if not isinstance(manifest, dict) or any(manifest.get(key) != value for key, value in CACHE_SIGNATURE.items()):
-        raise ValueError('Incompatible v2 LODES cache; rerun python -m v2.prepare_lodes.')
-    states = manifest.get('states', [])
-    if not states or len(states) != len(set(states)) or not set(states) <= set(STATE_ABBRS):
-        raise ValueError('Invalid states in v2 LODES manifest.')
-    for state in states:
-        if not (LODES_DIR / f'{state}.csv.gz').is_file():
-            raise ValueError(f'Missing prepared LODES file for {state}.')
-    manifest['coverage_complete'] = set(states) == set(STATE_ABBRS)
-    return manifest
+    records = V2DataStore().lodes_list(database_signature())
+    loaded = sorted(r['workplaceState'] for r in records if r['status'] == 'READY')
+    unavailable = sorted(r['workplaceState'] for r in records if r['status'] == 'UNAVAILABLE')
+    if not loaded and not unavailable:
+        raise ValueError('LODES data is not prepared. Run python -m v2.prepare_lodes or preview a region.')
+    ready = [r for r in records if r['status'] == 'READY']
+    return {**CACHE_SIGNATURE, 'states': loaded, 'requested_states': sorted(loaded + unavailable),
+            'unavailable_states': unavailable, 'coverage_complete': set(loaded) == set(STATE_ABBRS),
+            'coverage_scope': '50 US states and District of Columbia workplaces; excludes territories',
+            'sources': [source for r in ready for source in r['sources']],
+            'dataset_ids': {r['workplaceState']: r['id'] for r in ready}}
+
+
+def dataset_ids(manifest):
+    return [manifest['dataset_ids'][state] for state in manifest['states']]
 
 
 def calculate_core_connections(core_cbgs, manifest, progress_callback=None, *, allowed_state_fips=None):
     core = set(core_cbgs)
     inbound, outbound = Counter(), Counter()
-    for index, state in enumerate(manifest['states']):
-        if progress_callback:
-            progress_callback(f'Reading commuting connections ({state.upper()})...', 20 + int(40 * index / len(manifest['states'])))
-        for frame in pd.read_csv(LODES_DIR / f'{state}.csv.gz',
-                                 usecols=['home_cbg', 'work_cbg', 'jobs'],
-                                 dtype={'home_cbg': str, 'work_cbg': str, 'jobs': 'int64'},
-                                 chunksize=250_000):
-            if allowed_state_fips is not None:
-                # Scope both endpoints before totals and 95% selections are computed.
-                frame = frame.loc[
-                    frame.home_cbg.str[:2].isin(allowed_state_fips)
-                    & frame.work_cbg.str[:2].isin(allowed_state_fips)
-                ]
-            home_inside = frame.home_cbg.isin(core)
-            work_inside = frame.work_cbg.isin(core)
-            outbound.update(frame.loc[home_inside & ~work_inside].groupby('work_cbg').jobs.sum().to_dict())
-            inbound.update(frame.loc[~home_inside & work_inside].groupby('home_cbg').jobs.sum().to_dict())
+    if progress_callback:
+        progress_callback('Reading commuting connections from database...', 20)
+    for home, work, jobs in V2DataStore().flows(dataset_ids(manifest), core, 'connections', allowed_state_fips):
+        if home in core and work not in core:
+            outbound[work] += jobs
+        if work in core and home not in core:
+            inbound[home] += jobs
     return inbound, outbound
 
 
 def load_commute_flows(cluster, manifest, progress_callback=None):
-    """Primary-job flows for residents of the region: home_cbg -> {work_cbg: jobs}.
-
-    Workplaces may be inside or outside the region; the caller decides which
-    destinations are off-map. Every prepared workplace state is read because the
-    prepared files are keyed by workplace state.
-    """
-    homes = set(cluster)
+    """Read selected residents' flows across all prepared workplace states."""
+    if progress_callback:
+        progress_callback('Reading commuting flows from database...', 0)
     flows = {}
-    for index, state in enumerate(manifest['states']):
-        if progress_callback:
-            progress_callback(f'Reading commuting flows ({state.upper()})...', index / len(manifest['states']))
-        for frame in pd.read_csv(LODES_DIR / f'{state}.csv.gz',
-                                 usecols=['home_cbg', 'work_cbg', 'jobs'],
-                                 dtype={'home_cbg': str, 'work_cbg': str, 'jobs': 'int64'},
-                                 chunksize=250_000):
-            frame = frame.loc[frame.home_cbg.isin(homes)]
-            for (home, work), jobs in frame.groupby(['home_cbg', 'work_cbg']).jobs.sum().items():
-                destinations = flows.setdefault(home, {})
-                destinations[work] = destinations.get(work, 0) + int(jobs)
+    for home, work, jobs in V2DataStore().flows(dataset_ids(manifest), set(cluster), 'homes'):
+        destinations = flows.setdefault(home, {})
+        destinations[work] = destinations.get(work, 0) + jobs
     return flows
 
 

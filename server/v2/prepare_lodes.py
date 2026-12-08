@@ -1,23 +1,21 @@
-"""Run from Algorithms/server: python -m v2.prepare_lodes [--states md pa wv].
+"""Prepare shared PostgreSQL LODES counts. Raw files are temporary, not cached.
 
-Default: request all 50 states and DC. Missing sources produce an explicitly incomplete cache.
-Large raw downloads are retained so an interrupted preparation can be resumed.
+Run from Algorithms/server: python -m v2.prepare_lodes [--states md pa wv].
 """
 import argparse
-import gzip
 import hashlib
-import json
 import time
+import threading
 from collections import Counter
-from datetime import datetime, timezone
-from tempfile import NamedTemporaryFile
+from tempfile import TemporaryDirectory
 from pathlib import Path
 
 import pandas as pd
 import requests
 
 from . import LODES_JOB_TYPE, LODES_RELEASE, LODES_YEAR, download_cached
-from .lodes import CACHE_SIGNATURE, LODES_DIR, STATE_ABBRS
+from .lodes import database_signature, STATE_ABBRS
+from .data_store import V2DataStore, DataStoreError
 
 
 def report(message, progress_callback):
@@ -26,7 +24,7 @@ def report(message, progress_callback):
         progress_callback(message)
 
 
-def prepare_state(state, progress_callback=None):
+def prepare_state(state, directory, progress_callback=None):
     flows = Counter()
     sources = []
     total_jobs = 0
@@ -35,7 +33,7 @@ def prepare_state(state, progress_callback=None):
         url = f'https://lehd.ces.census.gov/data/lodes/{LODES_RELEASE}/{state}/od/{name}'
         report(f'Loading {name}', progress_callback)
         path = download_cached(
-            url, LODES_DIR / 'raw' / name,
+            url, directory / name,
             progress_callback=lambda message: report(message, progress_callback),
         )
         createdates = set()
@@ -67,112 +65,82 @@ def prepare_state(state, progress_callback=None):
         with path.open('rb') as source:
             digest = hashlib.file_digest(source, 'sha256').hexdigest()
         sources.append({'url': url, 'sha256': digest, 'createdates': sorted(createdates)})
-    temporary = None
-    report(f'Saving {state.upper()} commuting data...', progress_callback)
-    last_report = time.monotonic()
-    try:
-        with NamedTemporaryFile(dir=LODES_DIR, suffix='.csv.gz', delete=False) as output:
-            temporary = Path(output.name)
-        with gzip.open(temporary, 'wt') as output:
-            output.write('home_cbg,work_cbg,jobs\n')
-            for (home, work), jobs in sorted(flows.items()):
-                if jobs:
-                    output.write(f'{home},{work},{int(jobs)}\n')
-                if time.monotonic() - last_report >= 10:
-                    report(f'Saving {state.upper()} commuting data...', progress_callback)
-                    last_report = time.monotonic()
-        temporary.replace(LODES_DIR / f'{state}.csv.gz')
-    finally:
-        if temporary:
-            temporary.unlink(missing_ok=True)
-    report(f'Prepared {state.upper()}: {len(flows):,} CBG pairs', progress_callback)
-    return sources
+    return flows, sources
 
 
-def load_completed_state(state):
-    """Reuse application-managed aggregates; size is not a corruption checksum."""
-    try:
-        record = json.loads((LODES_DIR / f'{state}.prepared.json').read_text())
-        aggregate_size = (LODES_DIR / f'{state}.csv.gz').stat().st_size
-    except (OSError, ValueError):
-        return None
-    if not isinstance(record, dict):
-        return None
-    if any(record.get(key) != value for key, value in CACHE_SIGNATURE.items()):
-        return None
-    if (record.get('state') != state or record.get('aggregate_bytes') != aggregate_size
-            or not isinstance(record.get('sources'), list) or len(record['sources']) != 2):
-        return None
-    return record
-
-
-def write_state_record(state, record):
-    temporary = None
-    try:
-        with NamedTemporaryFile(mode='w', dir=LODES_DIR, delete=False) as output:
-            temporary = Path(output.name)
-            json.dump(record, output, indent=2)
-        temporary.replace(LODES_DIR / f'{state}.prepared.json')
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
-
-
-def prepare(states, force=False, progress_callback=None):
+def prepare(states, force=False, progress_callback=None, store=None):
     states = sorted(set(states))
     if not states or not set(states) <= set(STATE_ABBRS):
         raise ValueError('Provide at least one valid workplace state.')
-    LODES_DIR.mkdir(parents=True, exist_ok=True)
-    # The service serializes preparation; standalone CLI use requires a stopped server.
-    (LODES_DIR / 'manifest.json').unlink(missing_ok=True)
-    sources = []
-    loaded_states = []
-    unavailable_states = []
+    store = store or V2DataStore()
+    unavailable = []
+    ready = 0
     for index, state in enumerate(states, start=1):
         report(f'Preparing commuting data: {state.upper()} ({index}/{len(states)})', progress_callback)
-        record = None if force else load_completed_state(state)
-        if record is None:
-            (LODES_DIR / f'{state}.prepared.json').unlink(missing_ok=True)
+        while True:
+            claim = store.lodes_claim(database_signature(), state, force)
+            if claim['status'] != 'BUSY':
+                break
+            report(f'Waiting for shared {state.upper()} commuting preparation...', progress_callback)
+            time.sleep(5)
+        if claim['status'] == 'READY':
+            ready += 1
+            report(f'Reusing prepared {state.upper()} from database', progress_callback)
+            continue
+        if claim['status'] == 'UNAVAILABLE':
+            unavailable.append(state)
+            continue
+        stop = threading.Event()
+        heartbeat_errors = []
+
+        def heartbeat(stop=stop, claim=claim, heartbeat_errors=heartbeat_errors):
+            while not stop.wait(20):
+                try:
+                    store.lodes_update(claim, 'heartbeat')
+                except Exception as exc:
+                    heartbeat_errors.append(exc)
+                    return
+
+        thread = threading.Thread(target=heartbeat, daemon=True)
+        thread.start()
+        try:
+            with TemporaryDirectory(prefix='delineo-lodes-') as directory:
+                flows, sources = prepare_state(state, Path(directory), progress_callback)
+            if heartbeat_errors:
+                raise heartbeat_errors[0]
+            batch = []
+            count = 0
+            for (home, work), jobs in sorted(flows.items()):
+                if not jobs:
+                    continue
+                batch.append({'homeCbg': home, 'workCbg': work, 'jobs': str(jobs)})
+                count += 1
+                if len(batch) == 5000:
+                    store.lodes_update(claim, 'append', rows=batch)
+                    batch = []
+            if batch:
+                store.lodes_update(claim, 'append', rows=batch)
+            store.lodes_update(claim, 'finish', status='READY', flowCount=count, sources=sources, error=None)
+            ready += 1
+            report(f'Saved {state.upper()}: {count:,} commuting connections to database', progress_callback)
+        except Exception as exc:
+            missing = isinstance(exc, requests.HTTPError) and exc.response is not None and exc.response.status_code == 404
             try:
-                if progress_callback is None:
-                    state_sources = prepare_state(state)
-                else:
-                    state_sources = prepare_state(state, progress_callback=progress_callback)
-            except requests.HTTPError as exc:
-                if exc.response is None or exc.response.status_code != 404:
-                    raise
-                unavailable_states.append(state)
-                report(
-                    f'{state.upper()}: required {LODES_YEAR} commuting data is unavailable '
-                    '(HTTP 404); continuing with incomplete source coverage.',
-                    progress_callback,
-                )
-                continue
-            record = {
-                **CACHE_SIGNATURE, 'state': state,
-                'aggregate_bytes': (LODES_DIR / f'{state}.csv.gz').stat().st_size,
-                'sources': state_sources,
-            }
-            write_state_record(state, record)
-        else:
-            report(f'Reusing prepared {state.upper()}', progress_callback)
-        sources.extend(record['sources'])
-        loaded_states.append(state)
-    if not loaded_states:
-        raise ValueError(f'No complete {LODES_YEAR} LODES sources were available for the requested states.')
-    manifest = {
-        **CACHE_SIGNATURE, 'states': loaded_states,
-        'requested_states': states, 'unavailable_states': unavailable_states,
-        'coverage_complete': set(loaded_states) == set(STATE_ABBRS),
-        'coverage_scope': '50 US states and District of Columbia workplaces; excludes territories',
-        'prepared_at': datetime.now(timezone.utc).isoformat(), 'sources': sources,
-    }
-    (LODES_DIR / 'manifest.json').write_text(json.dumps(manifest, indent=2))
-    report(
-        'Commuting data is ready.' if not unavailable_states else
-        f'Commuting data is ready with missing workplace states: {", ".join(unavailable_states).upper()}.',
-        progress_callback,
-    )
+                store.lodes_update(claim, 'finish', status='UNAVAILABLE' if missing else 'FAILED',
+                                   flowCount=0, sources=[], error=str(exc)[:2000])
+            except DataStoreError:
+                pass  # Lease expiry allows recovery if storage itself is unavailable.
+            if not missing:
+                raise
+            unavailable.append(state)
+            report(f'{state.upper()}: required LODES sources unavailable (HTTP 404).', progress_callback)
+        finally:
+            stop.set()
+            thread.join(timeout=1)
+    if not ready:
+        raise ValueError('No complete LODES sources were available for the requested states.')
+    report('Commuting data is ready.' if not unavailable else
+           f'Commuting data ready with missing workplace states: {", ".join(unavailable).upper()}.', progress_callback)
 
 
 def main():
@@ -180,7 +148,7 @@ def main():
     parser.add_argument('--states', nargs='+', choices=STATE_ABBRS, default=list(STATE_ABBRS),
                         help='Workplace states to load. Defaults to all 50 states and DC; unavailable sources are reported.')
     parser.add_argument('--force', action='store_true',
-                        help='Rebuild aggregates, reusing cached raw downloads.')
+                        help='Rebuild database counts from fresh downloads. Run while no generation jobs are active.')
     args = parser.parse_args()
     prepare(set(args.states), force=args.force)
 

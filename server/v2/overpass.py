@@ -7,6 +7,8 @@ Network access goes through ``opener`` and ``sleep`` so tests can replace both.
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
+from datetime import datetime, timezone
 import socket
 import time
 import urllib.error
@@ -50,6 +52,13 @@ class _Failure(Exception):
         self.wait = wait
 
 
+@dataclass(frozen=True)
+class OverpassDownload:
+    payload: dict
+    source: str
+    fetched_at: str
+
+
 def fetch_overpass(
     query: str,
     *,
@@ -64,7 +73,7 @@ def fetch_overpass(
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
     progress_callback=None,
-) -> dict:
+) -> OverpassDownload:
     """POST ``query`` and return a payload that passed ``validate_payload``."""
     if not endpoints:
         raise ValueError("fetch_overpass needs at least one endpoint")
@@ -88,7 +97,8 @@ def fetch_overpass(
                     f'Requesting {host}, attempt {tries_made}/{len(endpoints) * attempts_per_endpoint} '
                     f'(timeout {timeout:.0f}s; retry budget {remaining:.0f}s remaining)...')
             try:
-                return _one_try(endpoint, body, timeout, min_elements, opener)
+                payload = _one_try(endpoint, body, timeout, min_elements, opener)
+                return OverpassDownload(payload, endpoint, datetime.now(timezone.utc).isoformat())
             except _Failure as failure:
                 last_reason = failure.reason
                 attempts.append(f"{endpoint}: {failure.reason}: {failure.detail}")
